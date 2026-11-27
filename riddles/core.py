@@ -403,6 +403,7 @@ class Core:
             # The terms are the caller's own answer, not a stored one, so this is no probe.
             self._refuse_answer_in(True, [answer, *aliases], text=text, theme=theme, notes=notes, tags=list(tags))
         with self._tx():
+            self._check_create_rate(who)  # counted in the transaction that inserts, so parallel creates cannot all pass
             code = code or self.next_code(language)
             if not CODE_RE.fullmatch(code):
                 raise Invalid("code must be 1-32 letters, digits, '-' or '_'")
@@ -844,6 +845,7 @@ class Core:
             raise Invalid("a change needs at least one editable field")
         self._validate(**{k: v for k, v in fields.items() if k in RIDDLE_EDITABLE})
         self._cap_lists(who, fields.get("aliases"), fields.get("tags"))
+        self._new_terms(who, fields.get("answer"), fields.get("aliases"))  # a short alias would block every chat message
         if not who.can(SCOPE_ANSWERS):
             open_now = self._one("SELECT COUNT(*) AS n FROM pending_change WHERE status = 'pending' AND principal = ?",
                                  (who.name,))

@@ -30,7 +30,7 @@ from typing import Any
 from .ai import HOUSE_RULES, Ai, _clean
 from .backend import parse_json
 from .core import MAX_CHAT_CHARS, MESSAGE_HIDDEN, Core, Row
-from .models import SCOPE_AI, SCOPE_WRITE, Conflict, Invalid, Principal, RiddleError
+from .models import SCOPE_AI, SCOPE_ANSWERS, SCOPE_WRITE, Conflict, Invalid, Principal, RiddleError
 
 MAX_STEPS = 3
 HISTORY = 10
@@ -62,14 +62,16 @@ class Chat:
         # Before anything is stored, redacted or sent: redaction and a model's reply can show whether a typed word was
         # hidden, so a message costs one unit per distinct word. The owner's admin token is exempt.
         self.core.spend_chat_budget(who, message)
-        shown = self.core.shown_message(who, message)  # a placeholder if a caller without answers:read hit a term
+        # A placeholder if a caller without answers:read hit any term, a stored proposal's included: the row is kept as
+        # written otherwise, and a later turn would send it to the model with marks where the term was.
+        shown = self.core.shown_message(who, message, pending=True)
         if session_id is None:
             # Whole-field rule for a caller without answers:read, and the whole message is checked before the cut to
             # 40 characters, so neither a cut nor a proposal term can leave a mark or part of a term in the title.
             session_id = int(self.core.create_session(who, self.core.chat_title(who, message), riddle_id)["id"])
         history = self.core.messages(who, session_id)[-HISTORY:]
         self.core.add_message(who, session_id, "user", shown)
-        if self.core.shown_message(who, message, pending=True) != message:
+        if shown != message:
             # No model call, also when only a stored proposal's term matched: whatever text it got (with a mark or
             # without) would show the match ('reply with the position of the hidden word').
             self.core.add_message(who, session_id, "assistant", MESSAGE_HIDDEN)
@@ -89,8 +91,8 @@ class Chat:
                 reply = str(step["reply"]).strip()
                 break
             outcome = self._run_tool(who, step, changes)
-            shown_step = self.ai.model_text(who, json.dumps(step, ensure_ascii=False))
-            transcript += f"\nAssistant: {shown_step}\n<result>{_clean(self.ai.model_text(who, outcome))}</result>"
+            shown_step = self._for_model(who, json.dumps(step, ensure_ascii=False))
+            transcript += f"\nAssistant: {shown_step}\n<result>{_clean(self._for_model(who, outcome))}</result>"
         else:
             reply = "I could not finish that in a few steps. Please narrow the request."
         reply = self.core.shown_reply(who, reply)
@@ -101,13 +103,20 @@ class Chat:
         parts = [f"You are the assistant in a riddle manager for horror riddles.\n{HOUSE_RULES}\n\n{TOOLS}"]
         if riddle_id is not None:
             r = self.core.get_riddle(who, riddle_id)
-            line = _clean(self.ai.model_text(who, r["text"]))
+            line = _clean(self._for_model(who, r["text"]))
             parts.append(f"Selected riddle {r['code']} ({r['language']}, {r['status']}): <riddle>{line}</riddle>")
         for m in history:
             speaker = "User" if m["role"] == "user" else "Assistant"
-            parts.append(f"{speaker}: {self.ai.model_text(who, m['content'])}")
-        parts.append(f"User: {self.ai.model_text(who, message)}\nAssistant (reply with one JSON object):")
+            parts.append(f"{speaker}: {self._for_model(who, m['content'])}")
+        parts.append(f"User: {self._for_model(who, message)}\nAssistant (reply with one JSON object):")
         return "\n".join(parts)
+
+    def _for_model(self, who: Principal, text: str) -> str:
+        """`text` as it goes into a prompt. For a caller without answers:read a text that redaction would change at all
+        (a row stored before an answer, alias or proposal was added, a tool result) becomes MESSAGE_HIDDEN whole, never
+        the text with marks: a mark shows the model where a term matched, and it could say so."""
+        shown = self.ai.model_text(who, text)
+        return MESSAGE_HIDDEN if shown != text and not who.can(SCOPE_ANSWERS) else shown
 
     def _run_tool(self, who: Principal, step: dict[str, Any], changes: list[Row]) -> str:
         tool, args = step.get("tool"), step.get("args")

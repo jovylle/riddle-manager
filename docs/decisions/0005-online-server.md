@@ -41,6 +41,11 @@ Fifth review (2026-11-28):
 - Removing a wrong guess by text is a probe: it is charged first and cannot remove a guess shown as hidden, so it looks the same as removing an absent one. Removal by id compares nothing and is preferred.
 - A chat session title for such a caller is MESSAGE_HIDDEN whole when the message names any term, a stored proposal's included (never a '[hidden]' mark), and the model is not called for a message that redaction against all terms, proposals included, would change.
 
+Sixth review (2026-11-28):
+- A chat row of a caller without answers:read is stored as `MESSAGE_HIDDEN` when any term, a proposal's included, matches it, and a prompt never carries a '[hidden]' mark: a history row, a selected riddle line or a tool result that redaction would change goes to the model as `MESSAGE_HIDDEN` whole.
+- The daily create cap is counted inside the transaction that inserts the riddle (the early check only saves the charge), so parallel creates cannot all pass at one below the cap.
+- `propose_change` applies the same 3-letter minimum as create and edit to an answer or alias from a caller without answers:read, so a proposal cannot put a one- or two-letter term into the redaction.
+
 Limits that keep the term list honest: at most 10 aliases at once and 20 open proposals per token name. The decrypted term list is kept in memory and dropped on a write that can change it, so one call does not decrypt everything again. The owner's token (with `answers:read`) is exempt from all of this.
 
 Build order:
