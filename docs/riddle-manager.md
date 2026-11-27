@@ -71,6 +71,22 @@ Run `serve` yourself (it holds the passphrase). Give the thread only a token and
 
 A thread then calls `next_riddle`, `get_prompt_safe_riddle`, `check_text_for_leaks`, `record_episode` and `mark_posted`. None of them return the answer. See `docs/riddle-manager-migration.md` for the skill changes.
 
+### Over HTTP: a harness with a URL and a token (nothing installed)
+
+The server also speaks MCP at `POST /mcp` (Streamable HTTP, JSON replies only, no streaming). A harness that accepts a remote MCP server connects with a URL and a bearer token. The same tools are listed, hidden by the token's scopes, exactly as over stdio. Placeholders only; use your own host and token:
+
+```json
+{"mcpServers": {"riddles": {
+  "type": "http",
+  "url": "https://<host>/mcp",
+  "headers": {"Authorization": "Bearer <token>"}}}}
+```
+
+- Local test: `http://127.0.0.1:<port>/mcp` while `serve` runs.
+- A token without `answers:read` never sees `get_answer`, and a token with no scopes sees no tools. Revoke a token alone with `python3 -m riddles token revoke <id>`.
+- The server accepts only the Host names `localhost`, `127.0.0.1` and `[::1]`, and an `Origin` header must be same-origin or loopback. A public `https://<host>` therefore needs the hosting decision in `docs/decisions/0005-online-server.md` first. Until then, use loopback.
+- `GET` and `DELETE` on `/mcp` return 405. Bodies are limited to 1 MB and must be `application/json`. Batches are refused.
+
 ## Backups and restore
 
 `python3 -m riddles backup` copies the database to `<home>/backups/riddles-<UTC stamp>.db` (14 kept). To restore, stop `serve`, copy a backup over `<home>/riddles.db`, and start again. A scheduled backup is available through `launchd` or `cron` running the same command.

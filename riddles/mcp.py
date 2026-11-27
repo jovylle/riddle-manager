@@ -6,6 +6,8 @@ Gotchas:
 - The answer is returned only by get_answer (needs answers:read). Every other tool goes through Core, which redacts.
 - A failed tool call is an isError result with the message only. Tracebacks never reach the client.
 - Arguments are checked against each tool's JSON Schema here, before Core is called.
+- Over HTTP (`handle_http`, used by POST /mcp in api.py) the same dispatch runs: one message in, one JSON reply out,
+  no batches, no SSE. Tools are hidden by the token's scopes on both transports.
 """
 from __future__ import annotations
 
@@ -415,6 +417,9 @@ class McpServer:
             return _error_reply(None, PARSE_ERROR, "parse error")
         if not isinstance(message, dict):
             return _error_reply(None, INVALID_REQUEST, "invalid request")
+        return self.process_message(message)
+
+    def process_message(self, message: dict[str, Any]) -> dict[str, Any] | None:
         try:
             return self.handle(message)
         except Exception as exc:  # one bad message must not stop the loop
@@ -486,3 +491,27 @@ def run(core: CoreLike, principal: Principal, ai: AiLike | None = None, stdin: T
         if reply is not None:
             stdout.write(json.dumps(reply, ensure_ascii=False, default=str) + "\n")
             stdout.flush()
+
+
+def handle_http(body: bytes, who: Principal, core: CoreLike, ai: AiLike | None = None) -> tuple[int, bytes]:
+    """One JSON-RPC message from an HTTP POST in, (status, JSON bytes) out. Same dispatch as stdio.
+
+    A notification gets 202 and an empty body. A batch or a body that is not one JSON object gets 400.
+    Tools are hidden by `who`'s scopes exactly as on stdio.
+    """
+    try:
+        message = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return 400, _json_bytes(_error_reply(None, PARSE_ERROR, "parse error"))
+    if isinstance(message, list):
+        return 400, _json_bytes(_error_reply(None, INVALID_REQUEST, "batches are not supported"))
+    if not isinstance(message, dict):
+        return 400, _json_bytes(_error_reply(None, INVALID_REQUEST, "invalid request"))
+    reply = McpServer(core, who, ai).process_message(message)
+    if reply is None:
+        return 202, b""
+    return 200, _json_bytes(reply)
+
+
+def _json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")

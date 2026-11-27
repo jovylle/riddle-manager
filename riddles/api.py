@@ -9,6 +9,8 @@ Gotchas:
 - Error bodies carry only a code and a message. Tracebacks and riddle data are never logged or returned.
 - The UI is read from riddles/ui/ through a name allow-list. Missing files are 404.
 - Query and path ints are validated here (422). Core still checks everything else.
+- POST /mcp is MCP over HTTP. This module never imports mcp: the server gets a `mcp_handler` hook from cli.py.
+  Without the hook /mcp is 404. The Origin header must be same-origin or loopback, or the request is 403.
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
     from .chat import Chat
 
 API = "/api/v1"
+MCP_PATH = "/mcp"
 MAX_BODY = 1024 * 1024
 JSON_TYPE = "application/json; charset=utf-8"
 MARKDOWN_TYPE = "text/markdown; charset=utf-8"
@@ -54,6 +57,7 @@ UI_TYPES = {
 }
 HTML_CSP = "default-src 'self'; connect-src 'self'; frame-ancestors 'none'"
 ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
+LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 DEFAULT_VIDEOS = Path.home() / "riddle-videos"
 DEFAULT_CAST = Path.home() / "foreAcn" / "lab" / "t3-flow-video-assistant" / "formats" / "horror-riddle"
 CREATE_FIELDS = frozenset({"language", "text", "code", "answer", "aliases", "tags", "difficulty", "theme",
@@ -62,6 +66,9 @@ STRING_FIELDS = frozenset({"language", "text", "code", "answer", "theme", "statu
 LIST_FIELDS = frozenset({"aliases", "tags"})
 
 _LOG = logging.getLogger("riddles.api")
+
+# (JSON-RPC body, caller) -> (HTTP status, reply bytes). Provided by cli.py, which may import mcp.
+McpHandler = Callable[[bytes, Principal], tuple[int, bytes]]
 
 
 class ApiError(Exception):
@@ -90,6 +97,7 @@ class App:
     chat: Chat | None
     videos_dir: Path
     cast_dir: Path
+    mcp_handler: McpHandler | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +107,7 @@ class Call:
     params: Mapping[str, str]
     query: Mapping[str, list[str]]
     raw: bytes
+    headers: Mapping[str, str]  # lower-case names
 
     @property
     def who(self) -> Principal:
@@ -581,6 +590,53 @@ def h_ui(call: Call) -> Reply:
     return _ui_reply(call.params["name"])
 
 
+# ---- handlers: MCP over HTTP ------------------------------------------------------------------
+
+def _authenticate(headers: Mapping[str, str], tokens: TokenStore) -> Principal:
+    scheme, _, token = (headers.get("authorization") or "").partition(" ")
+    principal = tokens.verify(token.strip()) if scheme.lower() == "bearer" else None
+    if principal is None:
+        raise ApiError(401, "unauthorized", "missing or invalid token")
+    return principal
+
+
+def _origin_ok(headers: Mapping[str, str]) -> bool:
+    """An Origin header, if sent, must be the server's own origin or a loopback origin (DNS rebinding)."""
+    origin = headers.get("origin")
+    if origin is None:
+        return True
+    try:
+        parts = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    same = parts.netloc.lower() == (headers.get("host") or "").strip().lower()
+    return same or (parts.hostname or "") in LOOPBACK_NAMES
+
+
+def _media_type(headers: Mapping[str, str]) -> str:
+    return (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+
+
+def h_mcp(call: Call) -> Reply:
+    hook = call.app.mcp_handler
+    if hook is None:
+        raise ApiError(404, "not_found", "no such route")
+    if not _origin_ok(call.headers):
+        raise ApiError(403, "forbidden", "origin not allowed")
+    if _media_type(call.headers) != "application/json":
+        raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
+    who = _authenticate(call.headers, call.app.tokens)
+    status, body = hook(call.raw, who)
+    return Reply(status, body)
+
+
+def h_mcp_refused(call: Call) -> Reply:
+    """GET and DELETE on /mcp: this server does not open a stream or end a session."""
+    return replace(_error_reply(405, "method_not_allowed", "method not allowed"), headers=(("Allow", "POST"),))
+
+
 # ---- routing ----------------------------------------------------------------------------------
 
 def _route(method: str, template: str, handler: Handler, *, auth: bool = True, body: bool = False) -> Route:
@@ -632,6 +688,9 @@ ROUTES: tuple[Route, ...] = (
     _route("GET", API + "/export/answers-md", h_export_answers),
     _route("GET", API + "/export/cast-json", h_export_cast),
     _route("POST", API + "/backup", h_backup),
+    _route("POST", MCP_PATH, h_mcp, auth=False, body=True),
+    _route("GET", MCP_PATH, h_mcp_refused, auth=False),
+    _route("DELETE", MCP_PATH, h_mcp_refused, auth=False),
 )
 
 
@@ -698,8 +757,9 @@ class _Handler(BaseHTTPRequestHandler):
             route, params = _match(method, unquote(split.path))
             template = route.template
             raw = self._read_body(route.body)
-            principal = self._authenticate() if route.auth else None
-            call = Call(self.app, principal, params, parse_qs(split.query, keep_blank_values=True), raw)
+            headers = {name.lower(): value for name, value in self.headers.items()}
+            principal = _authenticate(headers, self.app.tokens) if route.auth else None
+            call = Call(self.app, principal, params, parse_qs(split.query, keep_blank_values=True), raw, headers)
             return route.handler(call), template
         except ApiError as exc:
             return _error_reply(exc.status, exc.code, exc.message), template
@@ -735,13 +795,6 @@ class _Handler(BaseHTTPRequestHandler):
             raise ApiError(413, "payload_too_large", "body is over 1 MB")
         return self.rfile.read(length) if length else b""
 
-    def _authenticate(self) -> Principal:
-        scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
-        principal = self.app.tokens.verify(token.strip()) if scheme.lower() == "bearer" else None
-        if principal is None:
-            raise ApiError(401, "unauthorized", "missing or invalid token")
-        return principal
-
     def _send(self, reply: Reply, method: str, template: str) -> None:
         _LOG.info("%s %s %s", method, template, reply.status)
         try:
@@ -769,14 +822,15 @@ def _bind(app: App) -> type[_Handler]:
 
 def make_server(core: Core, tokens: TokenStore, ai: Ai | None = None, chat: Chat | None = None,
                 host: str = "127.0.0.1", port: int = 0, videos_dir: Path | None = None,
-                cast_dir: Path | None = None) -> ThreadingHTTPServer:
-    app = App(core, tokens, ai, chat, videos_dir or DEFAULT_VIDEOS, cast_dir or DEFAULT_CAST)
+                cast_dir: Path | None = None, mcp_handler: McpHandler | None = None) -> ThreadingHTTPServer:
+    app = App(core, tokens, ai, chat, videos_dir or DEFAULT_VIDEOS, cast_dir or DEFAULT_CAST, mcp_handler)
     return ThreadingHTTPServer((host, port), _bind(app))
 
 
 def serve(core: Core, tokens: TokenStore, ai: Ai | None, chat: Chat | None, host: str, port: int,
-          videos_dir: Path | None = None, cast_dir: Path | None = None) -> None:
-    server = make_server(core, tokens, ai, chat, host, port, videos_dir, cast_dir)
+          videos_dir: Path | None = None, cast_dir: Path | None = None,
+          mcp_handler: McpHandler | None = None) -> None:
+    server = make_server(core, tokens, ai, chat, host, port, videos_dir, cast_dir, mcp_handler)
     print(f"riddle manager on http://{host}:{server.server_address[1]}/")
     try:
         server.serve_forever()

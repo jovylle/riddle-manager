@@ -30,6 +30,7 @@ from .models import (
     VIDEO_THREAD_SCOPES,
     Invalid,
     NotFound,
+    Principal,
     RiddleError,
     admin,
 )
@@ -449,7 +450,7 @@ def _daily_backup(core: Core) -> None:
 def cmd_serve(args: argparse.Namespace) -> int:
     if not _is_loopback(args.host):
         raise RiddleError(f"refusing to serve on {args.host}: only loopback hosts (127.0.0.1, ::1, localhost)")
-    from . import api  # the REST server is written separately
+    from . import api, mcp
 
     tokens = _tokens()
     token = tokens.issue_ephemeral("ui-admin")
@@ -458,8 +459,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         ai = make_ai(core)
         chat = make_chat(core, ai)
         _daily_backup(core)
+
+        def mcp_http(body: bytes, who: Principal) -> tuple[int, bytes]:
+            return mcp.handle_http(body, who, core, ai)
+
         print(f"http://{shown}:{args.port}/#token={token}", flush=True)
-        api.serve(core, tokens, ai, chat, args.host, args.port, DEFAULT_VIDEOS, DEFAULT_CAST)
+        api.serve(core, tokens, ai, chat, args.host, args.port, DEFAULT_VIDEOS, DEFAULT_CAST, mcp_handler=mcp_http)
     return 0
 
 
