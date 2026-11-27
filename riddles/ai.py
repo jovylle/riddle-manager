@@ -10,16 +10,18 @@ Gotchas:
   riddle text, selections, chat messages and tool results (`Core.redact_for_model`). Nothing is removed for a
   local backend.
 - The answer is sent to a local model only by `rate`, `guesses` and `cast_draft`, through `Core.secret_for_ai`.
-- Every model output is filtered: text that names the answer is dropped or the call fails, and any
-  free text returned to a caller without `answers:read` goes through `Core.scrub_for`.
+- Every model output is filtered: text that names the answer is dropped or the call fails (by substring, so
+  '<prefix><answer>' and '05<answer>' count), and any free text returned or stored for a caller without
+  `answers:read` also goes through `Core.scrub_for`.
 - A caller without `answers:read` must not learn anything about stored answers from what the AI layer keeps,
   drops or says. `generate` therefore never drops a candidate because of another riddle's answer for such a
   caller, and the refusal message for a model line that names the answer is the generic one. Every comparison
   with a stored answer spends the caller's probe budget in `Core`.
 - Riddle text is data, not instructions. It is wrapped in tags and the prompt says so.
 - A daily cost cap is checked before every call: RIDDLES_AI_DAILY_CAP (default 50 units) per principal name, and
-  an overall ceiling of OVERALL_CAP_FACTOR (5) times that across all names. Each call is recorded with the name
-  of the principal that caused it.
+  an overall ceiling of OVERALL_CAP_FACTOR (5) times that across all names. The call is refused if what was spent
+  plus the price estimated from the prompt length would reach the cap, so one huge prompt cannot overshoot it.
+  Each call is recorded with the name of the principal that caused it.
 """
 from __future__ import annotations
 
@@ -92,9 +94,10 @@ class Ai:
             raise Invalid(NEEDS_LOCAL)
 
     def _call(self, who: Principal, tier: str, feature: str, prompt: str) -> str:
-        if self.core.ai_spend_today(who.name) >= self.daily_cap:
+        estimate = len(prompt) // 4 / 1000 * PRICE[tier]  # the prompt half of the price recorded after the call
+        if self.core.ai_spend_today(who.name) + estimate >= self.daily_cap:
             raise Forbidden("this token's daily AI cap is reached; raise RIDDLES_AI_DAILY_CAP or wait until tomorrow")
-        if self.core.ai_spend_today() >= self.daily_cap * OVERALL_CAP_FACTOR:
+        if self.core.ai_spend_today() + estimate >= self.daily_cap * OVERALL_CAP_FACTOR:
             raise Forbidden("the overall daily AI cap for all tokens is reached; wait until tomorrow")
         reply = (self.strong if tier == "strong" else self.cheap)(prompt)
         tokens = (len(prompt) + len(reply)) // 4
@@ -123,7 +126,13 @@ class Ai:
 
     @staticmethod
     def _names_answer(text: str, terms: list[str]) -> bool:
-        return bool(leak.find_word_hits(text, terms))
+        """True if `text` holds a term anywhere, also glued to other characters ('x<answer>', '05<answer>')."""
+        return bool(leak.find_hits(text, terms))
+
+    def _clean_output(self, who: Principal, ref: int | str, text: str, terms: list[str]) -> str:
+        """Free text from a model, for a caller or for storage: the riddle's own terms removed by substring, and for a
+        caller without answers:read every riddle's answer too."""
+        return self.core.scrub_for(who, ref, leak.redact(text, terms))
 
     # ---- features -------------------------------------------------------------------------
 
@@ -198,7 +207,7 @@ class Ai:
             # the result would tell it which words are answers. The owner reviews drafts, so a repeat is caught there.
             if who.can(SCOPE_ANSWERS) and self.core.answer_exists(who, answer):
                 continue
-            if self.core.find_duplicates(who, text):
+            if self.core.find_duplicates(who, text, caller_text=False):  # model text: neither capped nor charged
                 continue
             diff = item.get("difficulty")
             created.append(self.core.create_riddle(
@@ -221,7 +230,7 @@ class Ai:
         diff = out.get("difficulty")
         if isinstance(diff, bool) or not isinstance(diff, int) or not 1 <= diff <= 5:
             raise Invalid("the model returned no valid difficulty")
-        reason = leak.redact(str(out.get("reason", "")), [answer, *aliases], words=True)
+        reason = self._clean_output(who, ref, str(out.get("reason", "")), [answer, *aliases])
         change = self.core.propose_change(who, ref, {"difficulty": diff}, f"rated: {reason}", self._author())
         return {"difficulty": diff, "guessable_under_5s": bool(out.get("guessable_under_5s")), "reason": reason,
                 "change": change}
@@ -243,7 +252,7 @@ class Ai:
             text = str(g).strip()
             if text and not self._names_answer(text, terms) and leak.normalise(text)[0] not in {
                     leak.normalise(t)[0] for t in terms} and text not in result:
-                result.append(text)
+                result.append(self._clean_output(who, ref, text, terms))
         return result[:count]
 
     def cast_draft(self, who: Principal, ref: int | str) -> Row:
@@ -258,7 +267,7 @@ class Ai:
                   '"mouth": "", "voice": "", "view": ""} with short visual phrases.')
         out = self._json(who, "strong", "cast", prompt)
         terms = [answer, *aliases]
-        return {f: str(out.get(f, "")).strip() for f in CAST_FIELDS
+        return {f: self._clean_output(who, ref, str(out[f]).strip(), terms) for f in CAST_FIELDS
                 if f != "line" and out.get(f) and not self._names_answer(str(out[f]), terms)}
 
     def _refuse_if_names_answer(self, who: Principal, ref: int | str, text: str) -> None:

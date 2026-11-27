@@ -202,17 +202,15 @@ class AnswerSafetyTests(Fixture):
         got = payload(call(self.server(admin()), "get_answer", {"ref": self.rid}))
         self.assertEqual(got, {"answer": ANSWER, "aliases": ["zorb"]})
 
-    def test_check_text_returns_a_count_and_no_positions_for_a_thread(self) -> None:
+    def test_check_text_returns_only_yes_or_no_for_a_thread(self) -> None:
         got = payload(call(self.server(), "check_text_for_leaks", {"ref": self.rid, "text": f"x {ANSWER}"}))
         self.assertFalse(got["ok"])
-        self.assertGreaterEqual(got["hit_count"], 1)
-        self.assertNotIn("hits", got)
+        self.assertEqual(set(got), {"ok", "message"})
         self.assertNotIn(ANSWER, json.dumps(got))
 
     def test_clean_text_passes_the_check(self) -> None:
         got = payload(call(self.server(), "check_text_for_leaks", {"ref": self.rid, "text": "a clean caption"}))
         self.assertTrue(got["ok"])
-        self.assertEqual(got["hit_count"], 0)
 
 
 class FlowTests(Fixture):

@@ -10,9 +10,12 @@ Gotchas:
 - The result of `propose_edit` is one fixed string whether or not the text named an answer, and the session
   title is redacted before it is cut to 40 characters.
 - A session belongs to the principal that opened it (see `Core.sessions`).
-- Each message from a caller without answers:read spends one probe from the shared hourly budget
-  (`Core.spend_chat_budget`) before it is redacted or sent, because the model's reply can show whether a typed
-  word was hidden.
+- A message is at most MAX_CHAT_CHARS characters. Each message from a caller without answers:read is charged by
+  its distinct words to the shared hourly word budget (`Core.spend_chat_budget`) before it is stored, redacted or
+  sent, because redaction and the model's reply can show whether a typed word was hidden.
+- If redaction would change a message from a caller without answers:read, the stored message and the session title
+  become one fixed placeholder (`Core.shown_message`) and the model gets the redacted text. Nothing the caller
+  typed comes back with '[hidden]' marks.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from typing import Any
 
 from .ai import HOUSE_RULES, Ai, _clean
 from .backend import parse_json
-from .core import Core, Row
+from .core import MAX_CHAT_CHARS, Core, Row
 from .models import SCOPE_AI, SCOPE_WRITE, Conflict, Invalid, Principal, RiddleError
 
 MAX_STEPS = 3
@@ -49,17 +52,22 @@ class Chat:
         who.require(SCOPE_AI)
         if not message.strip():
             raise Invalid("message is empty")
-        # Before anything is redacted or sent: a model's reply can show whether a typed word was hidden, so each
-        # message from a caller without answers:read costs one probe. The owner's admin token is exempt.
-        self.core.spend_chat_budget(who)
+        if len(message) > MAX_CHAT_CHARS:
+            raise Invalid(f"message is too long (limit {MAX_CHAT_CHARS} characters)")
+        # Before anything is stored, redacted or sent: redaction and a model's reply can show whether a typed word was
+        # hidden, so a message costs one unit per distinct word. The owner's admin token is exempt.
+        self.core.spend_chat_budget(who, message)
+        shown = self.core.shown_message(who, message)  # a placeholder if a caller without answers:read hit a term
         if session_id is None:
             # Redact the whole message before cutting it to 40 characters, so a cut cannot leave part of an answer.
-            title = self.core.redact_for_model(who, message.strip())[:40]
+            title = shown if shown != message else self.core.redact_for_model(who, message.strip())[:40]
             session_id = int(self.core.create_session(who, title, riddle_id)["id"])
         history = self.core.messages(who, session_id)[-HISTORY:]
-        self.core.add_message(who, session_id, "user", message)
+        self.core.add_message(who, session_id, "user", shown)
+        # The model gets the redacted text when the stored one was replaced, so its reply cannot echo the guess.
+        prompt_message = message if shown == message else self.core.redact_for_model(who, message)
+        transcript = self._context(who, riddle_id, history, prompt_message)
         changes: list[Row] = []
-        transcript = self._context(who, riddle_id, history, message)
         reply = ""
         for _ in range(MAX_STEPS + 1):
             raw = self.ai.ask(who, "chat", transcript, tier="strong")

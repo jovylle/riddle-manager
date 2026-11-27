@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from riddles import leak
-from riddles.core import LEAK_CHECKS_PER_HOUR, Core
+from riddles.core import CHECK_MESSAGE, WORD_BUDGET_PER_HOUR, Core
 from riddles.db import connect
 from riddles.models import Conflict, Forbidden, Invalid, NotFound, Principal, admin, with_scopes
 
@@ -102,15 +102,15 @@ class AnswerSafetyTests(unittest.TestCase):
         with self.assertRaises(Forbidden):
             self.core.create_riddle(self.video, language="en", text="hello there")
 
-    def test_check_text_reports_positions_and_never_the_term(self) -> None:
+    def test_check_text_gives_a_thread_only_yes_or_no_and_never_the_term(self) -> None:
         text = f"a caption about {ALIAS}"
         result = self.core.check_text(self.video, self.rid, text)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["hit_count"], 1)
-        self.assertNotIn("hits", result)  # a thread token gets no offsets
+        self.assertEqual(result, {"ok": False, "message": CHECK_MESSAGE})  # no count, no offsets
         self.assertNotIn(ALIAS, json.dumps(result))
-        self.assertEqual(self.core.check_text(self.boss, self.rid, text)["hits"], [{"start": 16, "end": 20}])
-        self.assertTrue(self.core.check_text(self.video, self.rid, "a clean caption")["ok"])
+        owner = self.core.check_text(self.boss, self.rid, text)
+        self.assertEqual((owner["hit_count"], owner["hits"]), (1, [{"start": 16, "end": 20}]))
+        self.assertEqual(self.core.check_text(self.video, self.rid, "a clean caption"),
+                         {"ok": True, "message": CHECK_MESSAGE})
 
     def test_check_text_rejects_probe_sized_input(self) -> None:
         with self.assertRaises(Invalid):
@@ -164,7 +164,7 @@ class AnswerSafetyTests(unittest.TestCase):
         self.assertNotIn(ANSWER, json.dumps([dict(r) for r in rows]))
 
     def test_check_text_is_rate_limited_for_thread_token(self) -> None:
-        for _ in range(LEAK_CHECKS_PER_HOUR):
+        for _ in range(WORD_BUDGET_PER_HOUR):  # one word a call is one unit a call
             self.core.check_text(self.video, self.rid, "probe")
         with self.assertRaises(Forbidden):
             self.core.check_text(self.video, self.rid, "probe")

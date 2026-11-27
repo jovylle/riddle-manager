@@ -316,7 +316,7 @@ TOOLS: tuple[Tool, ...] = (
                                        "codes and similarity."),
          (SCOPE_READ,), _obj({"text": TEXT}, ("text",)), _find_duplicates),
     Tool("check_text_for_leaks", _described("Check a caption, prompt or file text for the answer. Returns ok and "
-                                            "a hit count only, never the matched term or its position."),
+                                            "a short message only, never the matched term, a count or a position."),
          (SCOPE_READ,), _obj({"ref": REF, "text": TEXT}, ("ref", "text")), _check_text_for_leaks),
     Tool("list_episodes", _described("List episodes, for one riddle or for all riddles."),
          (SCOPE_READ,), _obj({"ref": REF}), _list_episodes),

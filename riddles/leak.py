@@ -82,6 +82,18 @@ def _word_map(text: str) -> tuple[str, list[int], list[int]]:
     return "".join(flat), index, word
 
 
+def words(text: str) -> list[str]:
+    """The normalised words of `text` in order: "Mir-ror, ÉCHO" gives ["mir", "ror", "echo"]."""
+    flat, _, number = _word_map(text)
+    out: list[str] = []
+    for ch, n in zip(flat, number, strict=True):
+        if n == len(out):
+            out.append(ch)
+        else:
+            out[n] += ch
+    return out
+
+
 def find_word_hits(text: str, terms: list[str]) -> list[dict[str, int]]:
     """Occurrences of any term that start at a word start and end at a word end. "ice" is not in "voice".
 

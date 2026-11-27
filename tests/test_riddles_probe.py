@@ -10,7 +10,7 @@ from unittest import mock
 from riddles import db, leak
 from riddles.ai import Ai
 from riddles.chat import EDIT_RECEIVED, Chat
-from riddles.core import LEAK_CHECKS_PER_HOUR, MAX_CHECK_CHARS, NOT_ACCEPTED, Core
+from riddles.core import MAX_CHECK_CHARS, MESSAGE_HIDDEN, NOT_ACCEPTED, WORD_BUDGET_PER_HOUR, Core
 from riddles.db import connect
 from riddles.models import Conflict, Forbidden, Invalid, NotFound, Principal, admin, with_scopes
 from riddles.vault import Vault
@@ -118,7 +118,7 @@ class ProbeBudgetTests(unittest.TestCase):
             "update_riddle": lambda w, t: c.update_riddle(w, rid, {"notes": t}),
             "set_cast": lambda w, t: c.set_cast(w, rid, {"loc": t}),
             "add_wrong_guess": lambda w, t: c.add_wrong_guess(w, rid, t),
-            "propose_change": lambda w, t: c.propose_change(w, rid, {"notes": t}, "r", "ai:x"),
+            "propose_change": lambda w, t: c.propose_change(w, rid, {"notes": t}, t, "ai:x"),
             "answer_exists": lambda w, t: c.answer_exists(w, t),
             "names_answer": lambda w, t: c.names_answer(w, rid, t),
         }
@@ -131,39 +131,38 @@ class ProbeBudgetTests(unittest.TestCase):
                     self.boss, language="en", text=LINE, answer=ANSWER, aliases=[ALIAS])["id"])
                 who = writer(f"w-{name}")
                 call = self.paths()[name]
-                for i in range(LEAK_CHECKS_PER_HOUR):
+                for i in range(WORD_BUDGET_PER_HOUR):  # one word a call is one unit a call
                     try:
-                        call(who, f"probe {i}")
+                        call(who, f"p{i}")
                     except (Conflict, Invalid):
                         self.fail("an ordinary text was refused")
                 with self.assertRaises(Forbidden):
                     call(who, "one more")
 
     def test_success_and_failure_cost_the_same_and_the_budget_is_shared(self) -> None:
-        half = LEAK_CHECKS_PER_HOUR // 2
-        for i in range(half):
-            self.core.check_text(self.who, self.rid, f"probe {i}")
-        for i in range(half):  # alternate texts that name the answer (refused) and texts that do not (accepted)
-            text = f"it is {ANSWER}" if i % 2 else f"nothing here {i}"
+        for i in range(WORD_BUDGET_PER_HOUR - 99):  # one unit each
+            self.core.check_text(self.who, self.rid, f"p{i}")
+        for i in range(33):  # 3 units each: a text that names the answer (refused) and one that does not (accepted)
+            text = ANSWER if i % 2 else "x" * len(ANSWER)
             try:
                 self.core.update_riddle(self.who, self.rid, {"notes": text})
             except Conflict:
                 pass
-        with self.assertRaises(Forbidden):
-            self.core.add_wrong_guess(self.who, self.rid, "a clock")
+        with self.assertRaises(Forbidden):  # 101 + 99 units: nothing is left, whichever way the edits went
+            self.core.add_wrong_guess(self.who, self.rid, "a")
 
     def test_the_budget_is_per_principal_name(self) -> None:
-        for i in range(LEAK_CHECKS_PER_HOUR):
-            self.core.check_text(self.who, self.rid, f"probe {i}")
+        for i in range(WORD_BUDGET_PER_HOUR):
+            self.core.check_text(self.who, self.rid, f"p{i}")
         self.core.add_wrong_guess(writer("someone-else"), self.rid, "a clock")
 
     def test_a_principal_with_answers_read_is_exempt(self) -> None:
-        for i in range(LEAK_CHECKS_PER_HOUR + 5):
+        for i in range(WORD_BUDGET_PER_HOUR + 5):
             self.core.update_riddle(self.boss, self.rid, {"notes": f"note {i}"})
             self.core.add_wrong_guess(self.boss, self.rid, f"guess {i}")
 
     def test_edits_that_compare_nothing_do_not_spend_the_budget(self) -> None:
-        for _ in range(LEAK_CHECKS_PER_HOUR + 3):
+        for _ in range(WORD_BUDGET_PER_HOUR + 3):
             self.core.update_riddle(self.who, self.rid, {"status": "draft"})
         self.core.add_wrong_guess(self.who, self.rid, "a clock")
 
@@ -203,8 +202,8 @@ class ProbeBudgetTests(unittest.TestCase):
 
     def test_accepting_a_change_spends_the_budget(self) -> None:
         change = self.core.propose_change(self.boss, self.rid, {"notes": "a calm note"}, "r", "ai:x")
-        for i in range(LEAK_CHECKS_PER_HOUR):
-            self.core.check_text(self.who, self.rid, f"probe {i}")
+        for i in range(WORD_BUDGET_PER_HOUR):
+            self.core.check_text(self.who, self.rid, f"p{i}")
         with self.assertRaises(Forbidden):
             self.core.accept_change(self.who, change["id"])
 
@@ -290,7 +289,9 @@ class ChatHistoryTests(unittest.TestCase):
         shown = json.dumps([self.core.messages(self.ann, sid), self.core.sessions(self.ann)])
         self.assertNotIn(ANSWER, shown)
         self.assertNotIn(ALIAS, shown)
-        self.assertIn("[hidden]", shown)
+        self.assertNotIn("[hidden]", shown)  # marks would show where a typed word matched
+        self.assertEqual(self.core.messages(self.ann, sid)[0]["content"], MESSAGE_HIDDEN)
+        self.assertEqual(self.core.sessions(self.ann)[0]["title"], MESSAGE_HIDDEN)
         self.assertIn(ANSWER, self.core.messages(self.boss, sid)[0]["content"])
 
     def test_the_stored_title_never_holds_a_typed_answer(self) -> None:
@@ -343,6 +344,7 @@ class ChatHistoryTests(unittest.TestCase):
         db.migrate(conn)
         self.assertEqual(conn.execute("SELECT owner FROM chat_session").fetchone()["owner"], "admin")
         self.assertEqual(conn.execute("SELECT checked_by FROM leak_check").fetchone()["checked_by"], "w")
+        self.assertEqual(conn.execute("SELECT units FROM leak_check").fetchone()["units"], 1)  # one call, one unit
         conn.execute("INSERT INTO leak_check (riddle_id, target, ok, hit_count, checked_by, created_at)"
                      " VALUES (NULL, 'probe', 1, 0, 'w', 't')")
         self.assertEqual(db.migrate(conn), len(db.MIGRATIONS))

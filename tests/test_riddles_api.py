@@ -531,8 +531,7 @@ class VideoThreadTests(ServerCase):
         resp = self.thread("POST", "/api/v1/leak-check", body={"riddle": self.rid, "text": f"caption {ANSWER}"})
         self.assertEqual(resp.status, 200)
         self.assertFalse(resp.data()["ok"])
-        self.assertGreaterEqual(resp.data()["hit_count"], 1)
-        self.assertNotIn("hits", resp.data())  # offsets would let a long probe text read the answer off
+        self.assertEqual(set(resp.data()), {"ok", "message"})  # no count, no offsets: either would grade a probe
         self.assert_no_answer(resp)
 
     def test_episode_body_cannot_shadow_core_arguments(self) -> None:

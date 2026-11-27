@@ -152,6 +152,10 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE ai_run ADD COLUMN principal TEXT NOT NULL DEFAULT 'admin'
     """,
+    # The probe budget counts words tested, not calls. Existing rows were one call each, so they count as 1 unit.
+    """
+    ALTER TABLE leak_check ADD COLUMN units INTEGER NOT NULL DEFAULT 1
+    """,
 ]
 
 

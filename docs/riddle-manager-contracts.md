@@ -69,7 +69,7 @@ Auth: `Authorization: Bearer <token>` on everything except `GET /api/v1/health` 
 | `GET, POST /riddles/{ref}/episodes` | `episodes`, `record_episode` (body has `number` plus fields) |
 | `POST /riddles/{ref}/episodes/{number}/posted` `{platforms, posted_at?}` | `mark_posted` |
 | `GET, POST, DELETE /riddles/{ref}/wrong-guesses` | `wrong_guesses`, `add_wrong_guess {text}`, `remove_wrong_guess {text}` |
-| `POST /leak-check` `{riddle, text}` | `check_text` |
+| `POST /leak-check` `{riddle, text}` | `check_text` (a caller without `answers:read` gets `{ok, message}` only) |
 | `GET /changes?riddle=`, `POST /changes/{id}/accept`, `POST /changes/{id}/reject` | `pending_changes`, `accept_change`, `reject_change` |
 | `POST /ai/edit` `{riddle, action, selection?}` | `Ai.edit` |
 | `POST /ai/translate` `{riddle, language}` | `Ai.translate` |

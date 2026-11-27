@@ -15,6 +15,8 @@ Gotchas:
   Retry-After); per client address, a lockout after repeated failed token checks, on every route.
   The client address is the TCP peer unless RIDDLES_TRUST_PROXY=1 and the peer is loopback (the tunnel runs on this
   host): then it is CF-Connecting-IP. From any other peer that header is ignored.
+- A route that takes no body (every GET, and the open routes `/`, `/ui/*`, `/healthz`) answers 400 to any
+  Transfer-Encoding or non-zero Content-Length without reading, so no one can hold a thread without a token.
 - Token and limit checks run before the body is read. Every request has an overall deadline (REQUEST_DEADLINE)
   from the first read to the end of the body, and at most MAX_CONNECTIONS connections are served at once (extra
   ones get an immediate 503).
@@ -954,14 +956,19 @@ class _Handler(BaseHTTPRequestHandler):
                                self.app.trust_proxy)
 
     def _read_body(self, needed: bool) -> bytes:
+        if not needed:
+            # A route that takes no body never reads one: an unauthenticated caller could otherwise hold the thread
+            # while a body trickles in. Any Transfer-Encoding or non-zero Content-Length is refused before a read.
+            if self.headers.get("Transfer-Encoding") or not re.fullmatch(
+                    r"0{1,12}", (self.headers.get("Content-Length") or "0").strip()):
+                raise ApiError(400, "bad_request", "this route takes no body")
+            return b""
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             raise ApiError(411, "length_required", "send Content-Length; chunked bodies are not supported")
         value = self.headers.get("Content-Length")
         if value is None:
-            if needed:
-                raise ApiError(411, "length_required", "Content-Length is required")
-            return b""
+            raise ApiError(411, "length_required", "Content-Length is required")
         text = value.strip()
         if not re.fullmatch(r"[0-9]{1,12}", text):
             raise ApiError(400, "bad_request", "Content-Length must be a number")

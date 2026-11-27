@@ -22,7 +22,7 @@ from unittest import mock
 from riddles import api, cli, db, mcp
 from riddles.ai import OVERALL_CAP_FACTOR, Ai
 from riddles.chat import Chat
-from riddles.core import LEAK_CHECKS_PER_HOUR, Core
+from riddles.core import WORD_BUDGET_PER_HOUR, Core
 from riddles.db import connect
 from riddles.models import ALL_SCOPES, Forbidden, RiddleError, admin, with_scopes
 from riddles.tokens import TokenStore
@@ -312,6 +312,33 @@ class AuthBeforeBodyTests(RawClientCase):
             self.assertEqual(self.status_of(sock), 201)
 
 
+class NoBodyRouteTests(RawClientCase):
+    """Routes that take no body (and need no token) must not read one: slow bodies could fill the connection cap."""
+
+    def request(self, path: str, extra: str) -> int:
+        port = self.start_server(request_deadline=20.0)  # long: a read of the announced body would hang past the socket
+        with self.connect(port, timeout=3.0) as sock:
+            sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}\r\n".encode("ascii"))  # no body follows
+            return self.status_of(sock)
+
+    def test_an_open_route_refuses_a_body_before_reading_it(self) -> None:
+        for path in ("/healthz", "/", "/ui/app.js", "/mcp"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, "Content-Length: 1000000\r\n"), 400)
+                self.assertEqual(self.request(path, "Content-Length: 1\r\n"), 400)
+
+    def test_any_transfer_encoding_is_refused_on_an_open_route(self) -> None:
+        self.assertEqual(self.request("/healthz", "Transfer-Encoding: chunked\r\n"), 400)
+
+    def test_an_authenticated_route_without_a_body_refuses_one_too(self) -> None:
+        extra = f"Authorization: Bearer {self.boss}\r\nContent-Length: 1000000\r\n"
+        self.assertEqual(self.request("/api/v1/me", extra), 400)
+
+    def test_a_zero_length_or_no_length_is_fine(self) -> None:
+        self.assertEqual(self.request("/healthz", "Content-Length: 0\r\n"), 200)
+        self.assertEqual(self.request("/healthz", ""), 200)
+
+
 class DeadlineTests(RawClientCase):
     def test_a_body_that_never_arrives_gets_408_at_the_deadline(self) -> None:
         port = self.start_server(request_deadline=0.5)
@@ -444,13 +471,13 @@ class ChatBudgetTests(unittest.TestCase):
     def setUp(self) -> None:
         self.core = make_core()
         self.core.create_riddle(admin(), language="en", text=LINE, answer=ANSWER, status="approved")
-        self.model = Scripted(*[{"reply": "ok"}] * (LEAK_CHECKS_PER_HOUR * 3))
+        self.model = Scripted(*[{"reply": "ok"}] * (WORD_BUDGET_PER_HOUR * 3))
         self.chat = Chat(self.core, Ai(self.core, self.model, daily_cap=1000.0, model_name="fake"))
         self.ann = with_scopes("ann", ("riddles:read", "ai:use"))
 
     def test_chat_messages_share_the_hourly_probe_budget(self) -> None:
-        for i in range(LEAK_CHECKS_PER_HOUR):
-            self.chat.send(self.ann, f"message {i}")
+        for i in range(WORD_BUDGET_PER_HOUR):  # a one-word message is one unit
+            self.chat.send(self.ann, f"m{i}")
         before = len(self.model.prompts)
         with self.assertRaises(Forbidden):
             self.chat.send(self.ann, f"is it {ANSWER}?")
@@ -459,18 +486,18 @@ class ChatBudgetTests(unittest.TestCase):
             self.core.check_text(self.ann, "E01", "a caption")
 
     def test_a_probe_spent_elsewhere_counts_against_chat(self) -> None:
-        for i in range(LEAK_CHECKS_PER_HOUR):
-            self.core.check_text(self.ann, "E01", f"caption {i}")
+        for i in range(WORD_BUDGET_PER_HOUR):
+            self.core.check_text(self.ann, "E01", f"c{i}")
         with self.assertRaises(Forbidden):
             self.chat.send(self.ann, "hello")
 
     def test_the_owner_token_is_exempt(self) -> None:
-        for i in range(LEAK_CHECKS_PER_HOUR + 5):
+        for i in range(WORD_BUDGET_PER_HOUR + 5):
             self.chat.send(admin(), f"message {i}")
 
     def test_another_token_has_its_own_budget(self) -> None:
-        for i in range(LEAK_CHECKS_PER_HOUR):
-            self.chat.send(self.ann, f"message {i}")
+        for i in range(WORD_BUDGET_PER_HOUR):
+            self.chat.send(self.ann, f"m{i}")
         bob = with_scopes("bob", ("riddles:read", "ai:use"))
         self.chat.send(bob, "hello")
 

@@ -617,7 +617,7 @@ async function loadChecks() {
 
 function leakBlock() {
   return section("Leak check",
-    h("p", { class: "meta", text: "Paste a prompt, caption or file body. Only positions are shown, never the answer." }),
+    h("p", { class: "meta", text: "Paste a prompt, caption or file body. Only a yes or no (and positions, for the owner) is shown, never the answer." }),
     h("textarea", { id: "leak-text", rows: "3", "aria-label": "Text to check" }),
     btn("Check text", () => run(checkLeak)),
     h("p", { id: "leak-out", "aria-live": "polite" }));
@@ -627,7 +627,9 @@ async function checkLeak() {
   const res = await api("POST", "/api/v1/leak-check", { body: { riddle: state.riddle.id, text: $("#leak-text").value } });
   $("#leak-out").textContent = res.ok
     ? "OK: no answer found."
-    : `Possible answer at positions ${res.hits.map((hit) => `${hit.start} to ${hit.end}`).join(", ")}.`;
+    : res.hits
+      ? `Possible answer at positions ${res.hits.map((hit) => `${hit.start} to ${hit.end}`).join(", ")}.`
+      : "Possible answer found.";
 }
 
 /* Cast form. */

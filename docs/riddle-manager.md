@@ -64,7 +64,7 @@ export RIDDLES_AI_CMD_LOCAL=1    # only if RIDDLES_AI_CMD runs a model on this m
 
 Without it the server will not start with `RIDDLES_AI_CMD`, so a missing or mistyped `RIDDLES_LLM_BASE` cannot silently send answers to a command that talks to a provider.
 
-Both: `export RIDDLES_AI_DAILY_CAP=50` sets the cost units each token name may spend per UTC day (default 50). All tokens together are held to 5 times that value. Chat messages from a token without `answers:read` also spend one probe each from the same hourly budget as `check_text` (40 per hour); the admin token is exempt.
+Both: `export RIDDLES_AI_DAILY_CAP=50` sets the cost units each token name may spend per UTC day (default 50). All tokens together are held to 5 times that value. A call is refused when what was spent plus the price estimated from the prompt length would reach the cap. A token without `answers:read` also has an hourly budget of 200 word-units per token name, shared by `check_text`, `find_duplicates`, edits, cast, wrong guesses, change proposals and chat messages: a call costs the number of distinct words in the texts it compares (one unit per 6 characters of a longer word, at least 1), so one call that tests many guesses costs many units. A call over what is left is refused and compares nothing. Texts are limited to 600 characters and chat messages to 2000. The admin token is exempt.
 
 AI never changes a riddle by itself. `edit` and `rate` store a pending change that you accept or reject. `generate` creates drafts.
 
@@ -135,7 +135,7 @@ python3 -m riddles serve --host 127.0.0.1 --port 8765
 | Leak checks | 30 per 60 s, in addition to the requests limit | `POST /api/v1/leak-check` and MCP `check_text_for_leaks` (both count together) |
 | Failed sign-ins | 5 failed token checks within 5 min lock the client address out for 5 min | every route, including with a valid token (per client address, not per token) |
 
-- Requests: a socket read timeout of 15 s, an overall deadline of 30 s from the first read to the end of the body (408 if the body is still arriving, otherwise the connection is closed), at most 64 connections served at once (more get an immediate 503), and bodies of at most 1 MB. The token and the limits are checked before the body is read. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The app sends no `Strict-Transport-Security`; the edge must set it.
+- Requests: a socket read timeout of 15 s, an overall deadline of 30 s from the first read to the end of the body (408 if the body is still arriving, otherwise the connection is closed), at most 64 connections served at once (more get an immediate 503), and bodies of at most 1 MB. A route that takes no body (every GET, `/`, `/ui/*`, `/healthz`) answers 400 to a non-zero `Content-Length` or any `Transfer-Encoding` without reading. The token and the limits are checked before the body is read. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The app sends no `Strict-Transport-Security`; the edge must set it.
 - `GET /healthz` needs no token and returns `{"status": "ok"}` and nothing else. Use it for the tunnel's health check. It is logged at debug level only.
 - The web UI asks for the access token unless it is opened with the `#token=` fragment. The token is kept in `sessionStorage` only, is checked before it is kept, and is cleared by **Sign out** or by a 401.
 
@@ -150,5 +150,6 @@ python3 -m riddles serve --host 127.0.0.1 --port 8765
 ## Limits worth knowing
 
 - With the vault off, the answer guard is software, not a lock. With the vault on, the answers in `riddles.db` are ciphertext, but whoever has the passphrase (or a running `serve` and an admin token) can read them.
-- `check_text_for_leaks` is rate limited per token so it cannot be used to guess the answer.
+- `check_text_for_leaks` is charged per word against the hourly word budget (200 units) so it cannot be used to guess the answer. A token without `answers:read` gets only `ok` and a fixed message, no count and no positions.
+- For a token without `answers:read`: `q=`, `tag=` and `find_duplicates` skip riddles whose stored line, theme, notes or tags name their own answer; duplicate similarity is rounded to 0.1; episode fields are redacted by substring against every answer; a chat message that contains a protected word is stored and shown as `[message hidden: it contained protected text]`, never with `[hidden]` marks.
 - The chat answers in one piece (no streaming yet).
