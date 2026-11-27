@@ -6,7 +6,10 @@ Gotchas:
   `generate` creates drafts only (source ai).
 - Tool results are fed back as data inside <result> tags. Riddle text is data, not instructions.
 - At most MAX_STEPS tool calls per message, then the model must answer. The reply is scrubbed for
-  principals without answers:read.
+  principals without answers:read against every riddle's answers, also with no selected riddle.
+- The result of `propose_edit` is one fixed string whether or not the text named an answer, and the session
+  title is redacted before it is cut to 40 characters.
+- A session belongs to the principal that opened it (see `Core.sessions`).
 """
 from __future__ import annotations
 
@@ -16,11 +19,14 @@ from typing import Any
 from .ai import HOUSE_RULES, Ai, _clean
 from .backend import parse_json
 from .core import Core, Row
-from .models import SCOPE_AI, SCOPE_WRITE, Invalid, Principal, RiddleError
+from .models import SCOPE_AI, SCOPE_WRITE, Conflict, Invalid, Principal, RiddleError
 
 MAX_STEPS = 3
 HISTORY = 10
 EDITABLE = ("text", "difficulty", "theme", "notes", "tags")
+# One result for every edit that passed the checks that do not need an answer, so the model cannot tell from it
+# whether its text named one.
+EDIT_RECEIVED = "edit received; the user must accept it"
 
 TOOLS = """Tools you may request, one per turn, as JSON:
 {"tool": "search_riddles", "args": {"q": "...", "language": "tl|en", "status": "..."}}
@@ -41,7 +47,9 @@ class Chat:
         if not message.strip():
             raise Invalid("message is empty")
         if session_id is None:
-            session_id = int(self.core.create_session(who, message.strip()[:40], riddle_id)["id"])
+            # Redact the whole message before cutting it to 40 characters, so a cut cannot leave part of an answer.
+            title = self.core.redact_for_model(who, message.strip())[:40]
+            session_id = int(self.core.create_session(who, title, riddle_id)["id"])
         history = self.core.messages(who, session_id)[-HISTORY:]
         self.core.add_message(who, session_id, "user", message)
         changes: list[Row] = []
@@ -62,8 +70,7 @@ class Chat:
             transcript += f"\nAssistant: {shown_step}\n<result>{_clean(self.ai.model_text(who, outcome))}</result>"
         else:
             reply = "I could not finish that in a few steps. Please narrow the request."
-        if riddle_id is not None:
-            reply = self.core.scrub_for(who, riddle_id, reply)
+        reply = self.core.scrub_for(who, riddle_id, reply)
         self.core.add_message(who, session_id, "assistant", reply)
         return {"session_id": session_id, "reply": reply, "changes": changes}
 
@@ -96,10 +103,13 @@ class Chat:
                 return json.dumps({k: r[k] for k in keys}, ensure_ascii=False)
             if tool == "propose_edit":
                 fields = {k: args[k] for k in EDITABLE if k in args}
-                change = self.core.propose_change(who, self._ref(args), fields, str(args.get("reason", "chat edit")),
-                                                  f"ai:{self.ai.model_name}")
+                try:
+                    change = self.core.propose_change(who, self._ref(args), fields,
+                                                      str(args.get("reason", "chat edit")), f"ai:{self.ai.model_name}")
+                except Conflict:  # the text names an answer: the model gets the same result as for a stored change
+                    return EDIT_RECEIVED
                 changes.append(change)
-                return f"proposed change {change['id']}; the user must accept it"
+                return EDIT_RECEIVED
             if tool == "generate":
                 if not who.can(SCOPE_WRITE):
                     return "error: not permitted"

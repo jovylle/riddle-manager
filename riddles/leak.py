@@ -16,17 +16,26 @@ import unicodedata
 MIN_TERM = 3
 
 
+def _fold(ch: str) -> list[str]:
+    """The normalised characters one source character stands for: letters and digits, lowercase, no accents.
+
+    One source character can give none ("-"), one ("A") or several ("ss" for "ß", "fi" for "ﬁ"). Case folding can
+    also add a combining mark ("İ"), so marks are dropped after folding, not before.
+    """
+    return [c for c in unicodedata.normalize("NFKD", ch).casefold() if c.isalnum() and not unicodedata.combining(c)]
+
+
 def normalise(text: str) -> tuple[str, list[int]]:
-    """Return (letters and digits only, lowercase, no accents) plus each char's index in `text`."""
+    """Return (letters and digits only, lowercase, no accents) plus each char's index in `text`.
+
+    The two results always have the same length: one index entry per normalised character.
+    """
     out: list[str] = []
     index: list[int] = []
     for i, ch in enumerate(text):
-        for part in unicodedata.normalize("NFKD", ch):
-            if unicodedata.combining(part):
-                continue
-            if part.isalnum():
-                out.append(part.casefold())
-                index.append(i)
+        for part in _fold(ch):
+            out.append(part)
+            index.append(i)
     return "".join(out), index
 
 
@@ -59,8 +68,7 @@ def _word_map(text: str) -> tuple[str, list[int], list[int]]:
     current = -1
     in_word = False
     for i, ch in enumerate(text):
-        parts = [p.casefold() for p in unicodedata.normalize("NFKD", ch)
-                 if p.isalnum() and not unicodedata.combining(p)]
+        parts = _fold(ch)
         if parts:
             if not in_word:
                 current += 1

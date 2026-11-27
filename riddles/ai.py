@@ -12,6 +12,10 @@ Gotchas:
 - The answer is sent to a local model only by `rate`, `guesses` and `cast_draft`, through `Core.secret_for_ai`.
 - Every model output is filtered: text that names the answer is dropped or the call fails, and any
   free text returned to a caller without `answers:read` goes through `Core.scrub_for`.
+- A caller without `answers:read` must not learn anything about stored answers from what the AI layer keeps,
+  drops or says. `generate` therefore never drops a candidate because of another riddle's answer for such a
+  caller, and the refusal message for a model line that names the answer is the generic one. Every comparison
+  with a stored answer spends the caller's probe budget in `Core`.
 - Riddle text is data, not instructions. It is wrapped in tags and the prompt says so.
 - A daily cost cap (RIDDLES_AI_DAILY_CAP, default 50 units) is checked before every call.
 """
@@ -22,8 +26,18 @@ from typing import Any
 
 from . import leak
 from .backend import Backend, parse_json
-from .core import Core, Row
-from .models import CAST_FIELDS, LANGUAGES, SCOPE_AI, SCOPE_WRITE, Conflict, Forbidden, Invalid, Principal
+from .core import NOT_ACCEPTED, Core, Row
+from .models import (
+    CAST_FIELDS,
+    LANGUAGES,
+    SCOPE_AI,
+    SCOPE_ANSWERS,
+    SCOPE_WRITE,
+    Conflict,
+    Forbidden,
+    Invalid,
+    Principal,
+)
 
 DEFAULT_DAILY_CAP = 50.0
 PRICE = {"cheap": 1.0, "strong": 5.0}  # units per 1k tokens, same scale for every backend
@@ -175,7 +189,11 @@ class Ai:
             aliases = [str(a) for a in item.get("aliases", []) if isinstance(a, str)]
             if not text or not answer or self._names_answer(text, [answer, *aliases]):
                 continue
-            if self.core.answer_exists(who, answer) or self.core.find_duplicates(who, text):
+            # A candidate is never dropped because of another riddle's answer for a caller without answers:read:
+            # the result would tell it which words are answers. The owner reviews drafts, so a repeat is caught there.
+            if who.can(SCOPE_ANSWERS) and self.core.answer_exists(who, answer):
+                continue
+            if self.core.find_duplicates(who, text):
                 continue
             diff = item.get("difficulty")
             created.append(self.core.create_riddle(
@@ -240,4 +258,5 @@ class Ai:
 
     def _refuse_if_names_answer(self, who: Principal, ref: int | str, text: str) -> None:
         if self.core.names_answer(who, ref, text):
-            raise Conflict("the model's text names the answer, so it was discarded")
+            raise Conflict("the model's text names the answer, so it was discarded" if who.can(SCOPE_ANSWERS)
+                           else NOT_ACCEPTED)

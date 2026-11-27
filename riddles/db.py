@@ -127,6 +127,27 @@ MIGRATIONS: list[str] = [
     ALTER TABLE cast_member ADD COLUMN accent TEXT NOT NULL DEFAULT '';
     ALTER TABLE cast_member ADD COLUMN lang TEXT NOT NULL DEFAULT ''
     """,
+    # Chat sessions belong to the principal that opened them. Existing rows go to 'admin'.
+    """
+    ALTER TABLE chat_session ADD COLUMN owner TEXT NOT NULL DEFAULT 'admin'
+    """,
+    # leak_check is also the shared probe budget (core.py), and not every probe has a riddle: riddle_id may be NULL.
+    """
+    CREATE TABLE leak_check_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        riddle_id INTEGER REFERENCES riddle(id) ON DELETE CASCADE,
+        target TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        hit_count INTEGER NOT NULL,
+        checked_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    INSERT INTO leak_check_new (id, riddle_id, target, ok, hit_count, checked_by, created_at)
+        SELECT id, riddle_id, target, ok, hit_count, checked_by, created_at FROM leak_check;
+    DROP TABLE leak_check;
+    ALTER TABLE leak_check_new RENAME TO leak_check;
+    CREATE INDEX idx_leak_check_who ON leak_check(checked_by, created_at)
+    """,
 ]
 
 

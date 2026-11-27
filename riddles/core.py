@@ -4,7 +4,11 @@ Gotchas:
 - Answer safety lives here. A Principal without `answers:read` never receives `answer` or `aliases`,
   and free-text fields (notes, theme, tags, wrong guesses, cast values) are redacted against them.
 - `check_text` answers with positions only and is rate limited for principals without `answers:read`,
-  so it cannot be used to guess the answer word by word.
+  so it cannot be used to guess the answer word by word. Every other path that compares caller text with the
+  stored answer (edit, cast, wrong guess, proposed change, answer_exists, names_answer) spends the same
+  per-principal hourly budget through `_spend_probe_budget`, before it compares, success or failure.
+- Chat sessions belong to the principal that opened them. A principal without `answers:read` sees only its own,
+  and every title and message it reads is redacted against all answers, old versions and proposals included.
 - Versions store the answer too. They follow the same visibility rule as the riddle.
 - Reads of the answer by the AI layer use `_secret_terms`, which is private to this module. The AI layer
   gets only redacted text back from `redact_for_model`, never the terms.
@@ -16,7 +20,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -51,6 +55,10 @@ WORDS_PER_SECOND = 2.4
 DUPLICATE_RATIO = 0.8
 LEAK_CHECKS_PER_HOUR = 40
 MAX_CHECK_CHARS = 4096
+NOT_ACCEPTED = "that text was not accepted; reword it"
+RATE_LIMITED = "leak-check rate limit reached; try again later"
+# Edits to these fields are compared with the stored answer, so they spend the probe budget.
+COMPARED_FIELDS = frozenset({"text", "theme", "notes", "tags", "answer", "aliases"})
 BANNED_IMAGERY = ("gore", "decapitat", "noose", "hanging", "hanged", "suicide", "dismember", "entrails")
 
 
@@ -144,12 +152,52 @@ class Core:
             return value
         return leak.redact(value, self._secret_terms(riddle_id), words=True)
 
-    def _refuse_answer_in(self, terms: list[str], **fields: str | Sequence[str]) -> None:
-        """Raise if any field names the answer or an alias. The message names the field, never the term."""
+    def _refuse_answer_in(self, descriptive: bool, terms: list[str], /, **fields: str | Sequence[str]) -> None:
+        """Raise if any field names the answer or an alias. The message never holds the term.
+
+        `descriptive` is True for a caller who may read answers, or when `terms` came from the caller itself. Any
+        other caller gets one fixed message that does not say why, so the refusal is not a signal about the answer.
+        """
         for name, value in fields.items():
             for item in ([value] if isinstance(value, str) else value):
                 if item and leak.find_word_hits(item, terms):
-                    raise Conflict(f"{name} names the answer; reword it")
+                    raise Conflict(f"{name} names the answer; reword it" if descriptive else NOT_ACCEPTED)
+
+    @staticmethod
+    def _strings(values: Iterable[Any]) -> list[str]:
+        """The strings in `values`, one level of lists flattened. Anything else is ignored."""
+        out: list[str] = []
+        for v in values:
+            if isinstance(v, str):
+                out.append(v)
+            elif isinstance(v, (list, tuple)):
+                out += [str(x) for x in v]
+        return out
+
+    def _spend_probe_budget(self, who: Principal, kind: str, texts: Iterable[str] = (), *,
+                            riddle_id: int | None = None, target: str = "") -> int | None:
+        """Count one probe against `who`'s hourly budget BEFORE caller text is compared with an answer.
+
+        Every path that compares caller text with a stored answer calls this first, so success and failure cost the
+        same and a token without answers:read cannot bisect the answer. `check_text` shares the budget through the
+        leak_check table. The count is committed on its own, so a later failure does not undo it. A caller with
+        answers:read is exempt and gets None. Otherwise returns the id of the leak_check row. Raises Forbidden when
+        the budget is gone and Invalid when a text is longer than MAX_CHECK_CHARS (checked before any comparing).
+        """
+        if who.can(SCOPE_ANSWERS):
+            return None
+        with self._tx():
+            since = (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds")
+            used = self._one("SELECT COUNT(*) AS n FROM leak_check WHERE checked_by = ? AND created_at >= ?",
+                             (who.name, since))
+            if used is not None and int(used["n"]) >= LEAK_CHECKS_PER_HOUR:
+                raise Forbidden(RATE_LIMITED)
+            cur = self.conn.execute(
+                "INSERT INTO leak_check (riddle_id, target, ok, hit_count, checked_by, created_at)"
+                " VALUES (?,?,?,?,?,?)", (riddle_id, target or f"probe:{kind}", 1, 0, who.name, _now()))
+        if any(len(t) > MAX_CHECK_CHARS for t in texts):
+            raise Invalid(f"text is too long (limit {MAX_CHECK_CHARS} characters)")
+        return int(cur.lastrowid or 0)
 
     def _tags(self, riddle_id: int) -> list[str]:
         rows = self._all("SELECT tag FROM riddle_tag WHERE riddle_id = ? ORDER BY tag", (riddle_id,))
@@ -186,7 +234,8 @@ class Core:
         who.require(SCOPE_WRITE)
         self._validate(language=language, text=text, difficulty=difficulty, status=status, source=source)
         if strict:
-            self._refuse_answer_in([answer, *aliases], text=text, theme=theme, notes=notes, tags=list(tags))
+            # The terms are the caller's own answer, not a stored one, so this is no probe and costs no budget.
+            self._refuse_answer_in(True, [answer, *aliases], text=text, theme=theme, notes=notes, tags=list(tags))
         with self._tx():
             code = code or self.next_code(language)
             if not CODE_RE.fullmatch(code):
@@ -240,6 +289,12 @@ class Core:
     def update_riddle(self, who: Principal, ref: Ref, changes: Mapping[str, Any], reason: str = "edited",
                       author: str | None = None, strict: bool = True) -> Row:
         who.require(SCOPE_WRITE)
+        if strict and COMPARED_FIELDS & set(changes):
+            self._spend_probe_budget(who, "edit", self._strings(changes.values()))
+        return self._update_riddle(who, ref, changes, reason, author, strict)
+
+    def _update_riddle(self, who: Principal, ref: Ref, changes: Mapping[str, Any], reason: str, author: str | None,
+                       strict: bool) -> Row:
         allowed = {*RIDDLE_EDITABLE, "aliases", "tags"}
         unknown = set(changes) - allowed
         if unknown:
@@ -257,8 +312,9 @@ class Core:
                 secret_changed = terms != [current_answer, *self._secret_terms(rid)[1 if current_answer else 0:]]
                 # Check what is being written; if the answer itself changes, re-check every free-text field.
                 to_check = {k: changes.get(k, v) for k, v in current.items() if secret_changed or k in changes}
-                self._refuse_answer_in(terms, **{k: ([str(t) for t in v] if k == "tags" else str(v))
-                                                 for k, v in to_check.items()})
+                self._refuse_answer_in(who.can(SCOPE_ANSWERS), terms,
+                                       **{k: ([str(t) for t in v] if k == "tags" else str(v))
+                                          for k, v in to_check.items()})
             sets = {k: (v.strip() if isinstance(v, str) and k in ("text", "answer") else v)
                     for k, v in changes.items() if k in RIDDLE_EDITABLE}
             if "answer" in sets:
@@ -375,10 +431,13 @@ class Core:
         unknown = set(cast) - set(CAST_FIELDS)
         if unknown:
             raise Invalid(f"unknown cast field(s): {', '.join(sorted(unknown))}")
+        if strict and cast:
+            self._spend_probe_budget(who, "cast", [str(v) for v in cast.values()])
         with self._tx():
             rid = int(self._row(ref)["id"])
             if strict:
-                self._refuse_answer_in(self._secret_terms(rid), **{f"cast {k}": str(v) for k, v in cast.items()})
+                self._refuse_answer_in(who.can(SCOPE_ANSWERS), self._secret_terms(rid),
+                                       **{f"cast {k}": str(v) for k, v in cast.items()})
             self.conn.execute("INSERT OR IGNORE INTO cast_member (riddle_id) VALUES (?)", (rid,))
             if cast:
                 cols = ", ".join(f"{k} = ?" for k in cast)
@@ -440,10 +499,13 @@ class Core:
         text = text.strip()
         if not text:
             raise Invalid("guess is empty")
+        self._spend_probe_budget(who, "guess", [text])
         with self._tx():
             rid = int(self._row(ref)["id"])
             terms = self._secret_terms(rid)
             if leak.find_word_hits(text, terms) or leak.normalise(text)[0] in {leak.normalise(t)[0] for t in terms}:
+                if not who.can(SCOPE_ANSWERS):
+                    raise Conflict(NOT_ACCEPTED)
                 raise Invalid("that guess matches the answer")
             self.conn.execute("INSERT OR IGNORE INTO wrong_guess (riddle_id, text) VALUES (?,?)", (rid, text))
         return self.wrong_guesses(who, rid)
@@ -473,19 +535,19 @@ class Core:
         who.require(SCOPE_READ)
         if len(text) > MAX_CHECK_CHARS:
             raise Invalid(f"text is too long to check (limit {MAX_CHECK_CHARS} characters)")
+        rid = int(self._row(ref)["id"])
+        target = leak.text_hash(text)
+        # Counted first and committed on its own, so an attempt is on record even if the matching below raises.
+        entry = self._spend_probe_budget(who, "check", riddle_id=rid, target=target)
+        hits = leak.find_hits(text, self._secret_terms(rid))
         with self._tx():
-            rid = int(self._row(ref)["id"])
-            if not who.can(SCOPE_ANSWERS):
-                since = (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds")
-                used = self._one("SELECT COUNT(*) AS n FROM leak_check WHERE checked_by = ? AND created_at >= ?",
-                                 (who.name, since))
-                if used is not None and int(used["n"]) >= LEAK_CHECKS_PER_HOUR:
-                    raise Forbidden("leak-check rate limit reached; try again later")
-            hits = leak.find_hits(text, self._secret_terms(rid))
-            self.conn.execute(
-                "INSERT INTO leak_check (riddle_id, target, ok, hit_count, checked_by, created_at)"
-                " VALUES (?,?,?,?,?,?)",
-                (rid, leak.text_hash(text), int(not hits), len(hits), who.name, _now()))
+            if entry is None:
+                self.conn.execute(
+                    "INSERT INTO leak_check (riddle_id, target, ok, hit_count, checked_by, created_at)"
+                    " VALUES (?,?,?,?,?,?)", (rid, target, int(not hits), len(hits), who.name, _now()))
+            else:
+                self.conn.execute("UPDATE leak_check SET ok = ?, hit_count = ? WHERE id = ?",
+                                  (int(not hits), len(hits), entry))
         result: Row = {"riddle_id": rid, "ok": not hits, "hit_count": len(hits)}
         if who.can(SCOPE_ANSWERS):
             result["hits"] = hits
@@ -540,13 +602,15 @@ class Core:
         if not fields or set(fields) - allowed:
             raise Invalid("a change needs at least one editable field")
         self._validate(**{k: v for k, v in fields.items() if k in RIDDLE_EDITABLE})
+        self._spend_probe_budget(who, "propose", [*self._strings(fields.values()), reason])
         with self._tx():
             rid = int(self._row(ref)["id"])
             terms = self._secret_terms(rid)
             if "answer" in fields:
                 terms = [str(fields["answer"]), *terms[1:]]
-            self._refuse_answer_in(terms, **{k: (v if isinstance(v, str) else [str(x) for x in v])
-                                              for k, v in fields.items() if k in ("text", "theme", "notes", "tags")})
+            self._refuse_answer_in(who.can(SCOPE_ANSWERS), terms,
+                                   **{k: (v if isinstance(v, str) else [str(x) for x in v])
+                                      for k, v in fields.items() if k in ("text", "theme", "notes", "tags")})
             reason = leak.redact(reason, terms, words=True)
             cur = self.conn.execute(
                 "INSERT INTO pending_change (riddle_id, fields, author, reason, created_at) VALUES (?,?,?,?,?)",
@@ -580,14 +644,15 @@ class Core:
         """Apply a pending change. One transaction: if the edit fails (for example the answer changed since the
         proposal and the new text now names it), the change stays pending."""
         who.require(SCOPE_WRITE)
+        self._spend_probe_budget(who, "accept")
         with self._tx():
             row = self._one("SELECT * FROM pending_change WHERE id = ?", (change_id,))
             if row is None:
                 raise NotFound("change not found")
             if row["status"] != "pending":
                 raise Conflict(f"change already {row['status']}")
-            self.update_riddle(who, int(row["riddle_id"]), json.loads(self._unseal(row["fields"])),
-                               reason=row["reason"] or "accepted AI change", author=row["author"])
+            self._update_riddle(who, int(row["riddle_id"]), json.loads(self._unseal(row["fields"])),
+                                row["reason"] or "accepted AI change", row["author"], True)
             self.conn.execute("UPDATE pending_change SET status = 'accepted', decided_at = ? WHERE id = ?",
                               (_now(), change_id))
             return self.get_riddle(who, int(row["riddle_id"]))
@@ -619,11 +684,14 @@ class Core:
     def names_answer(self, who: Principal, ref: Ref, text: str) -> bool:
         """True if `text` contains the riddle's answer or an alias as a whole word. For vetting AI output."""
         who.require(SCOPE_AI)
+        self._spend_probe_budget(who, "names", [text])
         return bool(leak.find_word_hits(text, self._secret_terms(int(self._row(ref)["id"]))))
 
     def answer_exists(self, who: Principal, answer: str) -> bool:
-        """True if another live riddle already has this answer or alias. Needs write, so it is no probe for threads."""
+        """True if another live riddle already has this answer or alias. Needs write and, without answers:read,
+        spends the probe budget, because the result tells whether a chosen word is an existing answer."""
         who.require(SCOPE_WRITE)
+        self._spend_probe_budget(who, "exists", [answer])
         wanted = leak.normalise(answer)[0]
         if not wanted:
             return False
@@ -632,20 +700,50 @@ class Core:
                 return True
         return False
 
-    def scrub_for(self, who: Principal, ref: Ref, text: str) -> str:
-        """Remove the answer from `text` unless `who` may read answers."""
-        return self._hide(who, int(self._row(ref, include_deleted=True)["id"]), text)
+    def scrub_for(self, who: Principal, ref: Ref | None, text: str) -> str:
+        """Remove every riddle's answer from `text` unless `who` may read answers.
+
+        `ref` is the riddle the text is about, or None. It makes no difference to the result: free text can name
+        any riddle's answer, so the redaction always covers all of them (see `redact_for_model`).
+        """
+        if ref is not None:
+            self._row(ref, include_deleted=True)
+        return text if who.can(SCOPE_ANSWERS) else self._redact_everywhere(text)
+
+    def _every_secret_term(self) -> list[str]:
+        """Every stored answer and alias, deduplicated. Private: used to redact, never returned.
+
+        Besides the current answers and aliases this takes every old answer in the version history and every answer
+        or alias in a stored change proposal, so a word the owner has since replaced is still hidden. Old words
+        shorter than leak.MIN_TERM are left out: they would hide ordinary words.
+        """
+        current = [self._unseal(r["answer"]) for r in self._all("SELECT answer FROM riddle WHERE answer != ''")]
+        current += [self._unseal(r["alias"]) for r in self._all("SELECT alias FROM riddle_alias")]
+        old = [self._unseal(r["answer"]) for r in self._all("SELECT answer FROM riddle_version WHERE answer != ''")]
+        for r in self._all("SELECT fields FROM pending_change"):
+            proposed: Row = json.loads(self._unseal(r["fields"]))
+            old += self._strings([proposed.get("answer"), proposed.get("aliases")])
+        old = [t for t in old if len(leak.normalise(t)[0]) >= leak.MIN_TERM]
+        unique: dict[str, str] = {}
+        for term in [*current, *old]:
+            key = leak.normalise(term)[0]
+            if key:
+                unique.setdefault(key, term)
+        return list(unique.values())
+
+    def _redact_everywhere(self, text: str) -> str:
+        terms = self._every_secret_term()
+        return leak.redact(text, terms) if terms and text else text
 
     def redact_for_model(self, who: Principal, text: str) -> str:
         """`text` with every riddle's answer and aliases removed, for a prompt to a remote model. Returns text only.
 
         All riddles, not one: riddle text and free text (a chat message, a tool result) may name another riddle's
-        answer. No term is ever returned to the caller.
+        answer. Old answers from the version history and from stored proposals are removed too. No term is ever
+        returned to the caller.
         """
         who.require(SCOPE_AI)
-        terms = [self._unseal(r["answer"]) for r in self._all("SELECT answer FROM riddle WHERE answer != ''")]
-        terms += [self._unseal(r["alias"]) for r in self._all("SELECT alias FROM riddle_alias")]
-        return leak.redact(text, terms) if terms else text
+        return self._redact_everywhere(text)
 
     def record_ai_run(self, feature: str, model: str, tokens: int = 0, cost: float = 0.0) -> None:
         with self._tx():
@@ -658,28 +756,48 @@ class Core:
         return float(row["c"]) if row else 0.0
 
     def create_session(self, who: Principal, title: str = "", riddle_id: int | None = None) -> Row:
+        """Open a chat session owned by `who`. The title is redacted for everyone, so a typed answer never becomes
+        a stored title."""
         who.require(SCOPE_AI)
+        title = self._redact_everywhere(title)
         with self._tx():
-            cur = self.conn.execute("INSERT INTO chat_session (title, riddle_id, created_at) VALUES (?,?,?)",
-                                    (title, riddle_id, _now()))
+            cur = self.conn.execute("INSERT INTO chat_session (title, riddle_id, owner, created_at) VALUES (?,?,?,?)",
+                                    (title, riddle_id, who.name, _now()))
         return {"id": int(cur.lastrowid or 0), "title": title, "riddle_id": riddle_id}
 
+    def _visible_session(self, who: Principal, session_id: int) -> bool:
+        """A session is visible to its owner and to a caller with answers:read."""
+        row = self._one("SELECT owner FROM chat_session WHERE id = ?", (session_id,))
+        return row is not None and (row["owner"] == who.name or who.can(SCOPE_ANSWERS))
+
     def sessions(self, who: Principal) -> list[Row]:
+        """The caller's own sessions, newest first. A caller with answers:read sees everyone's. Titles are redacted
+        for callers without answers:read."""
         who.require(SCOPE_AI)
-        return [dict(r) for r in self._all("SELECT * FROM chat_session ORDER BY id DESC LIMIT 50")]
+        if who.can(SCOPE_ANSWERS):
+            rows = self._all("SELECT * FROM chat_session ORDER BY id DESC LIMIT 50")
+            return [dict(r) for r in rows]
+        rows = self._all("SELECT * FROM chat_session WHERE owner = ? ORDER BY id DESC LIMIT 50", (who.name,))
+        return [{**dict(r), "title": self._redact_everywhere(r["title"])} for r in rows]
 
     def add_message(self, who: Principal, session_id: int, role: str, content: str) -> None:
         who.require(SCOPE_AI)
-        if not self._one("SELECT 1 FROM chat_session WHERE id = ?", (session_id,)):
+        if not self._visible_session(who, session_id):  # someone else's session looks like a missing one
             raise NotFound("session not found")
         with self._tx():
             self.conn.execute("INSERT INTO chat_message (session_id, role, content, created_at) VALUES (?,?,?,?)",
                               (session_id, role, content, _now()))
 
     def messages(self, who: Principal, session_id: int) -> list[Row]:
+        """The messages of one session. Empty if it is not the caller's. Redacted for callers without answers:read."""
         who.require(SCOPE_AI)
-        return [dict(r) for r in self._all(
+        if not self._visible_session(who, session_id):
+            return []
+        rows = [dict(r) for r in self._all(
             "SELECT role, content, created_at FROM chat_message WHERE session_id = ? ORDER BY id", (session_id,))]
+        if who.can(SCOPE_ANSWERS):
+            return rows
+        return [{**r, "content": self._redact_everywhere(r["content"])} for r in rows]
 
     # ---- meta, backup ---------------------------------------------------------------------
 
