@@ -8,11 +8,13 @@ Gotchas:
   wrong guess, proposed change, answer_exists, names_answer, find_duplicates, chat messages) spends the same
   per-principal hourly WORD budget through `_spend_probe_budget`, before it compares, success or failure.
 - A caller without `answers:read` cannot use `tag=`, `q=` or `find_duplicates` to look inside a riddle whose stored
-  text, theme, notes or tags contain its own answer: those riddles are left out of the matching.
+  text, theme, notes or tags contain ANY riddle's answer or alias: those riddles are left out of the matching. The
+  same fields are redacted by substring against every answer when a riddle is shown (`_present`).
 - Chat sessions belong to the principal that opened them. A principal without `answers:read` sees only its own,
   and every title and message it reads is redacted against all answers, old versions and proposals included. A
   message or title the caller typed that names a protected term is replaced whole by MESSAGE_HIDDEN, never shown
-  with '[hidden]' marks that would show where a guess matched.
+  with '[hidden]' marks that would show where a guess matched. The same holds for the model's reply and tool
+  rows (`shown_reply`): a reply that redaction would change at all is replaced whole, and its words are charged.
 - Versions store the answer too. They follow the same visibility rule as the riddle.
 - Reads of the answer by the AI layer use `_secret_terms`, which is private to this module. The AI layer
   gets only redacted text back from `redact_for_model`, never the terms.
@@ -184,10 +186,16 @@ class Core:
 
     @staticmethod
     def _units(texts: Iterable[str]) -> int:
-        """What a call costs: the distinct normalised words in `texts`, one unit per CHARS_PER_UNIT characters of each
-        (at least one unit per word), and never less than 1."""
-        distinct = {w for t in texts for w in leak.words(t)}
-        return max(1, sum(-(-len(w) // CHARS_PER_UNIT) for w in distinct))
+        """What a call costs: the larger of two prices, and never less than 1. One is the distinct normalised words in
+        `texts`, one unit per CHARS_PER_UNIT characters of each (at least one unit per word). The other is the
+        length of all the normalised text at the same rate, because a term matches across separators: letters
+        joined by spaces, hyphens or zero-width characters must not cost less than the same letters glued. A text given
+        twice (an edit's note and reason) is priced once."""
+        items = list(texts)
+        distinct = {w for t in items for w in leak.words(t)}
+        by_word = sum(-(-len(w) // CHARS_PER_UNIT) for w in distinct)
+        by_length = -(-sum(len(leak.normalise(t)[0]) for t in set(items)) // CHARS_PER_UNIT)
+        return max(1, by_word, by_length)
 
     def _spend_probe_budget(self, who: Principal, kind: str, texts: Iterable[str] = (), *,
                             riddle_id: int | None = None, target: str = "",
@@ -224,23 +232,33 @@ class Core:
             raise Forbidden(RATE_LIMITED)
         return entry
 
-    def _names_own_answer(self, row: sqlite3.Row) -> bool:
-        """True if the stored line, theme, notes or a tag of this riddle contains its own answer or an alias."""
+    def _names_any_answer(self, row: sqlite3.Row, terms: list[str]) -> bool:
+        """True if the stored line, theme, notes or a tag of this riddle contains any riddle's answer or alias.
+        `terms` is the list from `_every_secret_term`, read once by the caller."""
         rid = int(row["id"])
-        terms = self._secret_terms(rid)
         return any(leak.find_hits(v, terms) for v in (row["text"], row["theme"], row["notes"], *self._tags(rid)) if v)
 
     def _tags(self, riddle_id: int) -> list[str]:
         rows = self._all("SELECT tag FROM riddle_tag WHERE riddle_id = ? ORDER BY tag", (riddle_id,))
         return [r["tag"] for r in rows]
 
-    def _present(self, who: Principal, row: sqlite3.Row) -> Row:
+    def _present(self, who: Principal, row: sqlite3.Row, terms: list[str] | None = None) -> Row:
+        """One riddle for `who`. Without answers:read the line, theme, notes and tags are redacted by substring against
+        every answer, alias and old answer (not only this riddle's), so a note naming another riddle's answer, or an
+        answer glued to other text, is hidden. `terms` is the list from `_every_secret_term`; a caller that presents
+        many rows reads it once and passes it in."""
         rid = int(row["id"])
+        reader = who.can(SCOPE_ANSWERS)
+        found: list[str] = [] if reader else (self._every_secret_term() if terms is None else terms)
+
+        def hide(value: str) -> str:
+            return leak.redact(value, found) if value else value
+
         out: Row = {
-            "id": rid, "code": row["code"], "language": row["language"], "text": self._hide(who, rid, row["text"]),
+            "id": rid, "code": row["code"], "language": row["language"], "text": hide(row["text"]),
             "difficulty": row["difficulty"], "status": row["status"], "source": row["source"],
-            "theme": self._hide(who, rid, row["theme"]), "notes": self._hide(who, rid, row["notes"]),
-            "tags": [self._hide(who, rid, t) for t in self._tags(rid)],
+            "theme": hide(row["theme"]), "notes": hide(row["notes"]),
+            "tags": [hide(t) for t in self._tags(rid)],
             "has_answer": bool(row["answer"]), "deleted": bool(row["deleted"]),
             "created_at": row["created_at"], "updated_at": row["updated_at"],
         }
@@ -392,9 +410,10 @@ class Core:
         if status:
             where.append("r.status = ?")
             args.append(status)
+        terms: list[str] = [] if who.can(SCOPE_ANSWERS) else self._every_secret_term()  # once per request
         if (tag or q) and not who.can(SCOPE_ANSWERS):
-            # Stored text can name the answer in old data. Matching on it would show which words are answers.
-            named = [int(r["id"]) for r in self._all("SELECT * FROM riddle") if self._names_own_answer(r)]
+            # Stored text can name an answer in old data. Matching on it would show which words are answers.
+            named = [int(r["id"]) for r in self._all("SELECT * FROM riddle") if self._names_any_answer(r, terms)]
             if named:
                 where.append(f"r.id NOT IN ({','.join('?' * len(named))})")
                 args += named
@@ -415,7 +434,7 @@ class Core:
         total = int(counted["n"]) if counted else 0
         rows = self._all(f"SELECT r.* FROM riddle r WHERE {clause} ORDER BY r.language, r.code LIMIT ? OFFSET ?",
                          (*args, max(1, min(limit, 500)), max(0, offset)))
-        return {"total": total, "items": [self._present(who, r) for r in rows]}
+        return {"total": total, "items": [self._present(who, r, terms) for r in rows]}
 
     def next_riddle(self, who: Principal, language: str | None = None, status: str = "approved") -> Row | None:
         """First riddle with this status whose line does not contain its own answer."""
@@ -632,7 +651,7 @@ class Core:
     def find_duplicates(self, who: Principal, text: str, exclude: int | None = None, *,
                         caller_text: bool = True) -> list[Row]:
         """Riddles whose line is close to `text`. A caller without answers:read gets the similarity rounded to the
-        nearest 0.1, and riddles whose stored text, theme, notes or tags name their own answer are left out.
+        nearest 0.1, and riddles whose stored text, theme, notes or tags name any riddle's answer are left out.
 
         `caller_text` is False when `text` came from the store or a model, not from the caller: it is then neither
         capped nor charged. Otherwise it is capped at MAX_CHECK_CHARS and charged to the word budget.
@@ -643,9 +662,10 @@ class Core:
                 raise Invalid(f"text is too long (limit {MAX_CHECK_CHARS} characters)")
             self._spend_probe_budget(who, "duplicates", [text])
         target = leak.normalise(text)[0]
+        terms: list[str] = [] if who.can(SCOPE_ANSWERS) else self._every_secret_term()  # once per request
         found: list[Row] = []
         for r in self._all("SELECT * FROM riddle WHERE deleted = 0"):
-            if r["id"] == exclude or (not who.can(SCOPE_ANSWERS) and self._names_own_answer(r)):
+            if r["id"] == exclude or (not who.can(SCOPE_ANSWERS) and self._names_any_answer(r, terms)):
                 continue
             ratio = difflib.SequenceMatcher(None, target, leak.normalise(r["text"])[0]).ratio()
             if ratio >= DUPLICATE_RATIO:
@@ -837,6 +857,19 @@ class Core:
             return text
         return MESSAGE_HIDDEN if self._redact_everywhere(text) != text else text
 
+    def shown_reply(self, who: Principal, text: str) -> str:
+        """The model's reply as it may be stored and shown to `who`. A caller without answers:read is charged the
+        reply's words like a typed message, and gets MESSAGE_HIDDEN when the charge does not fit in what is left or
+        when redaction would change the reply at all: a reply that lists candidates shows by the '[hidden]' mark
+        which one matched, and a copy of it in another form (ROT13) would survive. Others get the text as is."""
+        if who.can(SCOPE_ANSWERS):
+            return text
+        try:
+            self._spend_probe_budget(who, "reply", [text], max_chars=max(len(text), MAX_CHAT_CHARS))
+        except Forbidden:
+            return MESSAGE_HIDDEN
+        return self.shown_message(who, text)
+
     def create_session(self, who: Principal, title: str = "", riddle_id: int | None = None) -> Row:
         """Open a chat session owned by `who`. The title is redacted for everyone, so a typed answer never becomes
         a stored title."""
@@ -874,7 +907,7 @@ class Core:
 
     def messages(self, who: Principal, session_id: int) -> list[Row]:
         """The messages of one session. Empty if it is not the caller's. For callers without answers:read a message
-        they typed that names a protected term becomes MESSAGE_HIDDEN, and a reply is redacted."""
+        they typed, a reply or a tool row that names a protected term becomes MESSAGE_HIDDEN."""
         who.require(SCOPE_AI)
         if not self._visible_session(who, session_id):
             return []
@@ -885,9 +918,9 @@ class Core:
         terms = self._every_secret_term()
         out: list[Row] = []
         for r in rows:
-            shown = leak.redact(r["content"], terms)
-            # What the caller typed never comes back with '[hidden]' marks; the model's own reply may.
-            out.append({**r, "content": MESSAGE_HIDDEN if shown != r["content"] and r["role"] == "user" else shown})
+            # No row comes back with '[hidden]' marks: they show where a typed or listed word matched an answer.
+            out.append({**r, "content": MESSAGE_HIDDEN if leak.redact(r["content"], terms) != r["content"]
+                        else r["content"]})
         return out
 
     # ---- meta, backup ---------------------------------------------------------------------

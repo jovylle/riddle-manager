@@ -476,7 +476,7 @@ class ChatBudgetTests(unittest.TestCase):
         self.ann = with_scopes("ann", ("riddles:read", "ai:use"))
 
     def test_chat_messages_share_the_hourly_probe_budget(self) -> None:
-        for i in range(WORD_BUDGET_PER_HOUR):  # a one-word message is one unit
+        for i in range(WORD_BUDGET_PER_HOUR // 2):  # a one-word message and its one-word reply are two units
             self.chat.send(self.ann, f"m{i}")
         before = len(self.model.prompts)
         with self.assertRaises(Forbidden):
@@ -496,7 +496,7 @@ class ChatBudgetTests(unittest.TestCase):
             self.chat.send(admin(), f"message {i}")
 
     def test_another_token_has_its_own_budget(self) -> None:
-        for i in range(WORD_BUDGET_PER_HOUR):
+        for i in range(WORD_BUDGET_PER_HOUR // 2):
             self.chat.send(self.ann, f"m{i}")
         bob = with_scopes("bob", ("riddles:read", "ai:use"))
         self.chat.send(bob, "hello")

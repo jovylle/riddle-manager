@@ -87,11 +87,12 @@ class WordBudgetTests(unittest.TestCase):
         self.assertEqual((WORD_BUDGET_PER_HOUR, MAX_CHECK_CHARS, MAX_CHAT_CHARS), (200, 600, 2000))
 
     def test_a_call_costs_its_distinct_words_and_never_less_than_one(self) -> None:
-        self.core.check_text(self.who, self.rid, "alpha beta ALPHA, beta!")  # two distinct words
+        self.core.check_text(self.who, self.rid, "alpha beta")  # two distinct words, ten letters
         self.assertEqual(units_used(self.core, "reader"), 2)
         self.core.check_text(self.who, self.rid, "!!! ...")  # no letters
         self.core.check_text(self.who, self.rid, "")
         self.assertEqual(units_used(self.core, "reader"), 4)
+        self.assertEqual(Core._units(["alpha beta ALPHA, beta!"]), 3)  # the repeats add length: 18 letters
 
     def test_glued_words_cost_by_length_so_gluing_saves_nothing(self) -> None:
         glued = "a" * (CHARS_PER_UNIT * 20)

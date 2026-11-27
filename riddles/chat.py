@@ -7,6 +7,9 @@ Gotchas:
 - Tool results are fed back as data inside <result> tags. Riddle text is data, not instructions.
 - At most MAX_STEPS tool calls per message, then the model must answer. The reply is scrubbed for
   principals without answers:read against every riddle's answers, also with no selected riddle.
+- The reply is an oracle too (a list of candidates shows which one was hidden, and a ROT13 copy survives), so for
+  a caller without answers:read `Core.shown_reply` charges the reply's words to the same budget and replaces the
+  whole reply by MESSAGE_HIDDEN if redaction would change it at all or the budget is short.
 - The result of `propose_edit` is one fixed string whether or not the text named an answer, and the session
   title is redacted before it is cut to 40 characters.
 - A session belongs to the principal that opened it (see `Core.sessions`).
@@ -84,7 +87,7 @@ class Chat:
             transcript += f"\nAssistant: {shown_step}\n<result>{_clean(self.ai.model_text(who, outcome))}</result>"
         else:
             reply = "I could not finish that in a few steps. Please narrow the request."
-        reply = self.core.scrub_for(who, riddle_id, reply)
+        reply = self.core.shown_reply(who, reply)
         self.core.add_message(who, session_id, "assistant", reply)
         return {"session_id": session_id, "reply": reply, "changes": changes}
 
