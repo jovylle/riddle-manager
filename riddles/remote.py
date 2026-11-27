@@ -3,7 +3,9 @@
 Gotchas:
 - The bearer token decides the scopes. The `who` argument is accepted and ignored.
 - The token goes only in the Authorization header. It is never logged, never put in a URL and never shown in an error.
-- Redirects are refused, not followed. Only loopback hosts are allowed unless RIDDLES_ALLOW_REMOTE_HOST=1.
+- Redirects are refused, not followed. Plain http is allowed only for loopback hosts (127.0.0.1, localhost, ::1).
+  https is allowed for loopback hosts and for hosts listed in RIDDLES_REMOTE_HOSTS (comma-separated, exact match,
+  case-insensitive, no wildcards). URLs with userinfo (user:pass@) are refused.
 - Error replies become RiddleError subclasses that carry the server's message only.
 """
 from __future__ import annotations
@@ -24,22 +26,34 @@ Row = dict[str, Any]
 Ref = int | str
 
 API = "/api/v1"
-ALLOW_REMOTE_ENV = "RIDDLES_ALLOW_REMOTE_HOST"
+REMOTE_HOSTS_ENV = "RIDDLES_REMOTE_HOSTS"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UNREACHABLE = "cannot reach the Riddle Manager server"
 BAD_REPLY = "unexpected reply from the Riddle Manager server"
 MAX_MESSAGE = 500
 
 
+def _remote_hosts() -> frozenset[str]:
+    """The allow-list from RIDDLES_REMOTE_HOSTS. Entries are trimmed and lower-cased; empty entries are ignored."""
+    raw = os.environ.get(REMOTE_HOSTS_ENV, "")
+    return frozenset(entry.strip().lower() for entry in raw.split(",") if entry.strip())
+
+
 def _check_base_url(base_url: str) -> str:
     parts = urlsplit(base_url)
     if parts.path not in ("", "/") or parts.query or parts.fragment:
         raise Invalid("the base URL must be the server root, with no path, query or fragment")
-    if os.environ.get(ALLOW_REMOTE_ENV) == "1":
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise Invalid("the base URL must be an http or https URL with a host")
-    elif parts.scheme != "http" or (parts.hostname or "") not in LOOPBACK_HOSTS:
-        raise Invalid("only http://127.0.0.1, http://localhost and http://[::1] are allowed")
+    if parts.username is not None or parts.password is not None:
+        raise Invalid("the base URL must not contain user name or password (userinfo)")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise Invalid("the base URL must be an http or https URL with a host")
+    host = parts.hostname.lower()
+    if host in LOOPBACK_HOSTS:
+        return base_url.rstrip("/")
+    if parts.scheme == "http":
+        raise Invalid("http is allowed only for loopback hosts (127.0.0.1, localhost, ::1); use https for other hosts")
+    if host not in _remote_hosts():
+        raise Invalid(f"https is allowed for a non-loopback host only if it is listed in {REMOTE_HOSTS_ENV}")
     return base_url.rstrip("/")
 
 

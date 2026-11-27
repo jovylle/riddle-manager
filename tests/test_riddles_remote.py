@@ -26,7 +26,7 @@ from riddles.models import (
     RiddleError,
     admin,
 )
-from riddles.remote import ALLOW_REMOTE_ENV, RemoteAi, RemoteCore, fetch_principal
+from riddles.remote import REMOTE_HOSTS_ENV, RemoteAi, RemoteCore, fetch_principal
 from riddles.tokens import TokenStore
 
 ANSWER = "zorbulon"
@@ -195,27 +195,71 @@ class LoopbackTests(unittest.TestCase):
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop(ALLOW_REMOTE_ENV, None)
+        os.environ.pop(REMOTE_HOSTS_ENV, None)
 
-    def test_non_loopback_base_urls_are_refused(self) -> None:
-        for url in ("http://example.com", "http://10.0.0.5:8080", "https://127.0.0.1:8443",
-                    "http://127.0.0.1@example.com", "http://127.0.0.1:8080/api/v1", "ftp://127.0.0.1"):
+    def test_non_loopback_base_urls_are_refused_without_the_list(self) -> None:
+        for url in ("http://example.com", "http://10.0.0.5:8080", "https://riddles.example.test",
+                    "http://127.0.0.1:8080/api/v1", "ftp://127.0.0.1", "https://", "127.0.0.1:9"):
             with self.subTest(url=url), self.assertRaises(Invalid):
                 RemoteCore(url, TOKEN)
             with self.subTest(url=url), self.assertRaises(Invalid):
                 RemoteAi(url, TOKEN)
 
     def test_loopback_base_urls_are_allowed(self) -> None:
-        for url in ("http://127.0.0.1:9", "http://localhost:9", "http://[::1]:9", "http://127.0.0.1:9/"):
+        for url in ("http://127.0.0.1:9", "http://localhost:9", "http://[::1]:9", "http://127.0.0.1:9/",
+                    "https://127.0.0.1:9", "https://localhost:9", "https://[::1]:9"):
             with self.subTest(url=url):
                 RemoteCore(url, TOKEN)
 
-    def test_override_allows_a_remote_host(self) -> None:
-        os.environ[ALLOW_REMOTE_ENV] = "1"
-        RemoteCore("http://10.0.0.5:8080", TOKEN)
-        RemoteCore("https://example.com", TOKEN)
+    def test_https_host_not_in_the_list_is_refused(self) -> None:
+        os.environ[REMOTE_HOSTS_ENV] = "other.example.test"
         with self.assertRaises(Invalid):
-            RemoteCore("ftp://example.com", TOKEN)
+            RemoteCore("https://riddles.example.test", TOKEN)
+        with self.assertRaises(Invalid):
+            RemoteAi("https://riddles.example.test", TOKEN)
+
+    def test_https_listed_host_is_accepted(self) -> None:
+        # Only the client is built here. Construction makes no network call.
+        os.environ[REMOTE_HOSTS_ENV] = "other.example.test,riddles.example.test"
+        RemoteCore("https://riddles.example.test", TOKEN)
+        RemoteAi("https://riddles.example.test:8443/", TOKEN)
+
+    def test_http_to_a_non_loopback_host_is_refused_even_if_listed(self) -> None:
+        os.environ[REMOTE_HOSTS_ENV] = "riddles.example.test"
+        with self.assertRaises(Invalid):
+            RemoteCore("http://riddles.example.test", TOKEN)
+        with self.assertRaises(Invalid):
+            RemoteAi("http://riddles.example.test:8080", TOKEN)
+
+    def test_userinfo_is_refused_and_never_echoed(self) -> None:
+        os.environ[REMOTE_HOSTS_ENV] = "riddles.example.test"
+        for url in ("https://user:hunter2pass@riddles.example.test", "https://user@riddles.example.test",
+                    "https://:hunter2pass@riddles.example.test", "http://user:hunter2pass@127.0.0.1:9",
+                    "http://127.0.0.1@example.com"):
+            with self.subTest(url=url), self.assertRaises(Invalid) as ctx:
+                RemoteCore(url, TOKEN)
+            self.assertNotIn("hunter2pass", str(ctx.exception))
+
+    def test_host_match_is_case_insensitive(self) -> None:
+        os.environ[REMOTE_HOSTS_ENV] = "Riddles.Example.TEST"
+        RemoteCore("https://RIDDLES.example.test", TOKEN)
+        RemoteCore("https://riddles.example.test", TOKEN)
+
+    def test_empty_and_whitespace_list_entries_are_ignored(self) -> None:
+        os.environ[REMOTE_HOSTS_ENV] = " , ,riddles.example.test, "
+        RemoteCore("https://riddles.example.test", TOKEN)
+        with self.assertRaises(Invalid):
+            RemoteCore("https://other.example.test", TOKEN)
+        os.environ[REMOTE_HOSTS_ENV] = " , ,"
+        with self.assertRaises(Invalid):
+            RemoteCore("https://riddles.example.test", TOKEN)
+
+    def test_list_entries_are_exact_hosts_not_wildcards(self) -> None:
+        os.environ[REMOTE_HOSTS_ENV] = "*.example.test,example.test"
+        for url in ("https://riddles.example.test", "https://sub.example.test", "https://a.example.test"):
+            with self.subTest(url=url), self.assertRaises(Invalid):
+                RemoteCore(url, TOKEN)
+        RemoteCore("https://example.test", TOKEN)
 
 
 # ---- a live REST server with an in-memory database --------------------------------------------
