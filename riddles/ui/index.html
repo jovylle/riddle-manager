@@ -18,18 +18,19 @@
     <div class="top-actions">
       <button type="button" id="btn-backup">Backup</button>
       <button type="button" id="btn-import">Import</button>
+      <button type="button" id="btn-signout" hidden>Sign out</button>
     </div>
   </header>
 
   <p id="status" class="status" role="status" aria-live="polite"></p>
 
   <section id="auth" class="auth" aria-labelledby="auth-title" hidden>
-    <h2 id="auth-title">Sign in with a token</h2>
-    <p>Paste your Riddle Manager API token. It is kept only for this browser tab.</p>
+    <h2 id="auth-title">Sign in</h2>
+    <p>Enter your access token. It is kept only in this browser tab and is cleared when you sign out.</p>
     <form id="auth-form" class="row">
-      <label for="auth-token">API token</label>
+      <label for="auth-token">Access token</label>
       <input id="auth-token" name="token" type="password" autocomplete="off" required>
-      <button type="submit">Use token</button>
+      <button type="submit">Sign in</button>
     </form>
   </section>
 

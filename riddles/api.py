@@ -4,19 +4,25 @@ Every route calls Core (or an allowed module) with the caller's Principal.
 
 Gotchas:
 - Bearer tokens are checked by TokenStore.verify. The Principal goes to every Core call, so core.py enforces scopes.
-- The Host header must be localhost, 127.0.0.1 or [::1] (any port). That stops DNS rebinding.
-  No CORS headers are ever sent.
+- The Host header must be localhost, 127.0.0.1, [::1] or a name in RIDDLES_PUBLIC_HOSTS (any port). That stops
+  DNS rebinding. No CORS headers are ever sent.
 - Error bodies carry only a code and a message. Tracebacks and riddle data are never logged or returned.
 - The UI is read from riddles/ui/ through a name allow-list. Missing files are 404.
 - Query and path ints are validated here (422). Core still checks everything else.
 - POST /mcp is MCP over HTTP. This module never imports mcp: the server gets a `mcp_handler` hook from cli.py.
-  Without the hook /mcp is 404. The Origin header must be same-origin or loopback, or the request is 403.
+  Without the hook /mcp is 404. The Origin header must be same-origin, loopback or a public host, or the request is 403.
+- Limits (constants below): per token principal, a general limit and a stricter leak-check limit (429 with
+  Retry-After); per client address, a lockout after repeated failed token checks, on every route.
+  The client address is the TCP peer unless RIDDLES_TRUST_PROXY=1 (CF-Connecting-IP, behind the tunnel).
+- GET /healthz is open and returns {"status": "ok"} only.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,7 +42,7 @@ from .models import (
     Principal,
     RiddleError,
 )
-from .tokens import TokenStore
+from .tokens import RateLimiter, TokenStore
 
 if TYPE_CHECKING:
     from .ai import Ai
@@ -44,6 +50,7 @@ if TYPE_CHECKING:
 
 API = "/api/v1"
 MCP_PATH = "/mcp"
+HEALTH_PATH = "/healthz"
 MAX_BODY = 1024 * 1024
 JSON_TYPE = "application/json; charset=utf-8"
 MARKDOWN_TYPE = "text/markdown; charset=utf-8"
@@ -58,12 +65,24 @@ UI_TYPES = {
 HTML_CSP = "default-src 'self'; connect-src 'self'; frame-ancestors 'none'"
 ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+PUBLIC_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 DEFAULT_VIDEOS = Path.home() / "riddle-videos"
 DEFAULT_CAST = Path.home() / "foreAcn" / "lab" / "t3-flow-video-assistant" / "formats" / "horror-riddle"
 CREATE_FIELDS = frozenset({"language", "text", "code", "answer", "aliases", "tags", "difficulty", "theme",
                            "status", "source", "notes", "reason"})
 STRING_FIELDS = frozenset({"language", "text", "code", "answer", "theme", "status", "source", "notes", "reason"})
 LIST_FIELDS = frozenset({"aliases", "tags"})
+
+# Limits. Per token principal unless noted. Changing one changes the docs in docs/riddle-manager.md too.
+RATE_LIMIT = 120  # requests per window across the REST API and /mcp
+RATE_WINDOW = 60.0
+LEAK_RATE_LIMIT = 30  # leak checks (REST and MCP check_text_for_leaks), on top of RATE_LIMIT
+LEAK_RATE_WINDOW = 60.0
+AUTH_FAILURE_LIMIT = 5  # failed token checks per client address...
+AUTH_FAILURE_WINDOW = 300.0
+LOCKOUT_SECONDS = 300.0  # ...lock that address out on every route for this long
+READ_TIMEOUT = 15  # seconds per socket read (slowloris)
+LEAK_TOOL = "check_text_for_leaks"
 
 _LOG = logging.getLogger("riddles.api")
 
@@ -72,13 +91,15 @@ McpHandler = Callable[[bytes, Principal], tuple[int, bytes]]
 
 
 class ApiError(Exception):
-    """An error raised by the API layer itself (auth, host, body, route, AI not configured)."""
+    """An error raised by the API layer itself (auth, host, body, route, AI not configured, limits)."""
 
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str,
+                 headers: tuple[tuple[str, str], ...] = ()) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.headers = headers
 
 
 @dataclass(frozen=True)
@@ -90,6 +111,15 @@ class Reply:
 
 
 @dataclass(frozen=True)
+class Throttles:
+    """Rate and lockout state. make_server builds one per server, so servers never share counts."""
+    general: RateLimiter
+    leak: RateLimiter
+    failures: RateLimiter
+    lockouts: RateLimiter
+
+
+@dataclass(frozen=True)
 class App:
     core: Core
     tokens: TokenStore
@@ -97,7 +127,10 @@ class App:
     chat: Chat | None
     videos_dir: Path
     cast_dir: Path
+    throttles: Throttles
     mcp_handler: McpHandler | None = None
+    public_hosts: frozenset[str] = frozenset()
+    trust_proxy: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +141,7 @@ class Call:
     query: Mapping[str, list[str]]
     raw: bytes
     headers: Mapping[str, str]  # lower-case names
+    client: str  # the address the limits key on
 
     @property
     def who(self) -> Principal:
@@ -171,6 +205,7 @@ class Route:
     pattern: re.Pattern[str]
     auth: bool
     body: bool
+    leak: bool  # counts against the stricter leak-check limit
 
 
 # ---- replies and errors -----------------------------------------------------------------------
@@ -304,6 +339,11 @@ def _backup_folder() -> Path:
 
 def h_health(call: Call) -> Reply:
     return _json_reply(200, {"ok": True})
+
+
+def h_healthz(call: Call) -> Reply:
+    """For the tunnel and the edge: says the process answers. Nothing about the data or the version."""
+    return _json_reply(200, {"status": "ok"})
 
 
 def h_me(call: Call) -> Reply:
@@ -592,16 +632,57 @@ def h_ui(call: Call) -> Reply:
 
 # ---- handlers: MCP over HTTP ------------------------------------------------------------------
 
-def _authenticate(headers: Mapping[str, str], tokens: TokenStore) -> Principal:
+def _authenticate(headers: Mapping[str, str], app: App, client: str) -> Principal:
     scheme, _, token = (headers.get("authorization") or "").partition(" ")
-    principal = tokens.verify(token.strip()) if scheme.lower() == "bearer" else None
+    principal = app.tokens.verify(token.strip()) if scheme.lower() == "bearer" else None
     if principal is None:
+        _record_failure(app.throttles, client)
         raise ApiError(401, "unauthorized", "missing or invalid token")
     return principal
 
 
-def _origin_ok(headers: Mapping[str, str]) -> bool:
-    """An Origin header, if sent, must be the server's own origin or a loopback origin (DNS rebinding)."""
+def _record_failure(throttles: Throttles, client: str) -> None:
+    """The failure that fills the window starts the lockout. Only token checks count, never a valid token."""
+    throttles.failures.allow(client)
+    if throttles.failures.retry_after(client):
+        throttles.lockouts.allow(client)
+
+
+def _refuse_locked(throttles: Throttles, client: str) -> None:
+    """Checked before routing, so a locked address gets 429 on every route, even with a valid token."""
+    wait = throttles.lockouts.retry_after(client)
+    if wait:
+        raise _limited(wait, "too many failed sign-ins; try again later")
+
+
+def _limited(retry_after: int, message: str) -> ApiError:
+    return ApiError(429, "rate_limited", message, (("Retry-After", str(retry_after)),))
+
+
+def _admit(app: App, who: Principal, *, leak: bool) -> None:
+    """Every call counts against the general limit. A leak check also counts against the stricter one."""
+    throttles = app.throttles
+    if not throttles.general.allow(who.name):
+        raise _limited(throttles.general.retry_after(who.name), "too many requests; slow down")
+    if leak and not throttles.leak.allow(who.name):
+        raise _limited(throttles.leak.retry_after(who.name), "too many leak checks; slow down")
+
+
+def _mcp_tool(raw: bytes) -> str | None:
+    """The tool name of a JSON-RPC tools/call message, or None. Same parse as mcp.handle_http."""
+    try:
+        message = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(message, dict) or message.get("method") != "tools/call":
+        return None
+    params = message.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _origin_ok(headers: Mapping[str, str], public_hosts: frozenset[str]) -> bool:
+    """An Origin header, if sent, must be the server's own origin, loopback or a public host (DNS rebinding)."""
     origin = headers.get("origin")
     if origin is None:
         return True
@@ -612,7 +693,8 @@ def _origin_ok(headers: Mapping[str, str]) -> bool:
     if parts.scheme not in ("http", "https"):
         return False
     same = parts.netloc.lower() == (headers.get("host") or "").strip().lower()
-    return same or (parts.hostname or "") in LOOPBACK_NAMES
+    host = parts.hostname or ""
+    return same or host in LOOPBACK_NAMES or host in public_hosts
 
 
 def _media_type(headers: Mapping[str, str]) -> str:
@@ -623,11 +705,12 @@ def h_mcp(call: Call) -> Reply:
     hook = call.app.mcp_handler
     if hook is None:
         raise ApiError(404, "not_found", "no such route")
-    if not _origin_ok(call.headers):
+    if not _origin_ok(call.headers, call.app.public_hosts):
         raise ApiError(403, "forbidden", "origin not allowed")
     if _media_type(call.headers) != "application/json":
         raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
-    who = _authenticate(call.headers, call.app.tokens)
+    who = _authenticate(call.headers, call.app, call.client)
+    _admit(call.app, who, leak=_mcp_tool(call.raw) == LEAK_TOOL)
     status, body = hook(call.raw, who)
     return Reply(status, body)
 
@@ -639,16 +722,18 @@ def h_mcp_refused(call: Call) -> Reply:
 
 # ---- routing ----------------------------------------------------------------------------------
 
-def _route(method: str, template: str, handler: Handler, *, auth: bool = True, body: bool = False) -> Route:
+def _route(method: str, template: str, handler: Handler, *, auth: bool = True, body: bool = False,
+           leak: bool = False) -> Route:
     parts = re.split(r"\{(\w+)\}", template)
     regex = "".join(f"(?P<{p}>[^/]+)" if i % 2 else re.escape(p) for i, p in enumerate(parts))
-    return Route(method, template, handler, re.compile(f"^{regex}$"), auth, body)
+    return Route(method, template, handler, re.compile(f"^{regex}$"), auth, body, leak)
 
 
 ROUTES: tuple[Route, ...] = (
     _route("GET", "/", h_index, auth=False),
     _route("GET", "/ui/{name}", h_ui, auth=False),
     _route("GET", API + "/health", h_health, auth=False),
+    _route("GET", HEALTH_PATH, h_healthz, auth=False),
     _route("GET", API + "/me", h_me),
     _route("GET", API + "/stats", h_stats),
     _route("GET", API + "/riddles", h_list),
@@ -671,7 +756,7 @@ ROUTES: tuple[Route, ...] = (
     _route("GET", API + "/riddles/{ref}/wrong-guesses", h_wrong_list),
     _route("POST", API + "/riddles/{ref}/wrong-guesses", h_wrong_add, body=True),
     _route("DELETE", API + "/riddles/{ref}/wrong-guesses", h_wrong_remove, body=True),
-    _route("POST", API + "/leak-check", h_leak_check, body=True),
+    _route("POST", API + "/leak-check", h_leak_check, body=True, leak=True),
     _route("GET", API + "/changes", h_changes),
     _route("POST", API + "/changes/{change_id}/accept", h_accept),
     _route("POST", API + "/changes/{change_id}/reject", h_reject),
@@ -713,7 +798,7 @@ class _Handler(BaseHTTPRequestHandler):
     app: App
     server_version = "riddles"
     sys_version = ""
-    timeout = 15
+    timeout = READ_TIMEOUT  # socket timeout: a client that stops sending is dropped after this many seconds
 
     def log_message(self, format: str, *args: Any) -> None:
         """Request logging is done in _send, with method, route template and status only."""
@@ -753,16 +838,22 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._allowed_host():
                 self.close_connection = True
                 raise ApiError(403, "forbidden", "host not allowed")
+            client = self._client_address()
+            _refuse_locked(self.app.throttles, client)
             split = urlsplit(self.path)
             route, params = _match(method, unquote(split.path))
             template = route.template
             raw = self._read_body(route.body)
             headers = {name.lower(): value for name, value in self.headers.items()}
-            principal = _authenticate(headers, self.app.tokens) if route.auth else None
-            call = Call(self.app, principal, params, parse_qs(split.query, keep_blank_values=True), raw, headers)
+            principal = None
+            if route.auth:
+                principal = _authenticate(headers, self.app, client)
+                _admit(self.app, principal, leak=route.leak)
+            call = Call(self.app, principal, params, parse_qs(split.query, keep_blank_values=True), raw, headers,
+                        client)
             return route.handler(call), template
         except ApiError as exc:
-            return _error_reply(exc.status, exc.code, exc.message), template
+            return replace(_error_reply(exc.status, exc.code, exc.message), headers=exc.headers), template
         except RiddleError as exc:
             return _error_reply(exc.code, _snake(type(exc).__name__), str(exc)), template
         except Exception as exc:  # the class name only: messages and tracebacks can carry riddle data
@@ -775,7 +866,17 @@ class _Handler(BaseHTTPRequestHandler):
             name = host[: host.find("]") + 1] if "]" in host else ""
         else:
             name = host.split(":", 1)[0] if host.count(":") == 1 else host
-        return name in ALLOWED_HOSTS
+        return name in ALLOWED_HOSTS or name in self.app.public_hosts
+
+    def _client_address(self) -> str:
+        """The TCP peer. Behind the tunnel (RIDDLES_TRUST_PROXY=1) the CF-Connecting-IP value, if it is an IP."""
+        peer = str(self.client_address[0])
+        if not self.app.trust_proxy:
+            return peer
+        try:
+            return str(ipaddress.ip_address((self.headers.get("CF-Connecting-IP") or "").strip()))
+        except ValueError:
+            return peer
 
     def _read_body(self, needed: bool) -> bytes:
         if self.headers.get("Transfer-Encoding"):
@@ -796,13 +897,15 @@ class _Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     def _send(self, reply: Reply, method: str, template: str) -> None:
-        _LOG.info("%s %s %s", method, template, reply.status)
+        # Health probes are frequent and carry nothing, so they log at debug only.
+        _LOG.log(logging.DEBUG if template == HEALTH_PATH else logging.INFO, "%s %s %s", method, template, reply.status)
         try:
             self.send_response(reply.status)
             self.send_header("Content-Type", reply.content_type)
             self.send_header("Content-Length", str(len(reply.body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             for name, value in reply.headers:
                 self.send_header(name, value)
             self.end_headers()
@@ -820,17 +923,35 @@ def _bind(app: App) -> type[_Handler]:
     return Bound
 
 
+def parse_public_hosts(text: str) -> frozenset[str]:
+    """RIDDLES_PUBLIC_HOSTS: comma-separated host names. Trimmed and lower-cased. Empty or invalid entries
+    (schemes, ports, paths, wildcards) are ignored."""
+    names = (part.strip().lower() for part in text.split(","))
+    return frozenset(name for name in names if PUBLIC_HOST.fullmatch(name))
+
+
 def make_server(core: Core, tokens: TokenStore, ai: Ai | None = None, chat: Chat | None = None,
                 host: str = "127.0.0.1", port: int = 0, videos_dir: Path | None = None,
-                cast_dir: Path | None = None, mcp_handler: McpHandler | None = None) -> ThreadingHTTPServer:
-    app = App(core, tokens, ai, chat, videos_dir or DEFAULT_VIDEOS, cast_dir or DEFAULT_CAST, mcp_handler)
+                cast_dir: Path | None = None, mcp_handler: McpHandler | None = None,
+                public_hosts: frozenset[str] = frozenset(), trust_proxy: bool = False,
+                clock: Callable[[], float] = time.monotonic) -> ThreadingHTTPServer:
+    throttles = Throttles(
+        general=RateLimiter(RATE_LIMIT, RATE_WINDOW, clock),
+        leak=RateLimiter(LEAK_RATE_LIMIT, LEAK_RATE_WINDOW, clock),
+        failures=RateLimiter(AUTH_FAILURE_LIMIT, AUTH_FAILURE_WINDOW, clock),
+        lockouts=RateLimiter(1, LOCKOUT_SECONDS, clock),
+    )
+    app = App(core, tokens, ai, chat, videos_dir or DEFAULT_VIDEOS, cast_dir or DEFAULT_CAST, throttles,
+              mcp_handler, public_hosts, trust_proxy)
     return ThreadingHTTPServer((host, port), _bind(app))
 
 
 def serve(core: Core, tokens: TokenStore, ai: Ai | None, chat: Chat | None, host: str, port: int,
           videos_dir: Path | None = None, cast_dir: Path | None = None,
-          mcp_handler: McpHandler | None = None) -> None:
-    server = make_server(core, tokens, ai, chat, host, port, videos_dir, cast_dir, mcp_handler)
+          mcp_handler: McpHandler | None = None, public_hosts: frozenset[str] = frozenset(),
+          trust_proxy: bool = False) -> None:
+    server = make_server(core, tokens, ai, chat, host, port, videos_dir, cast_dir, mcp_handler, public_hosts,
+                         trust_proxy)
     print(f"riddle manager on http://{host}:{server.server_address[1]}/")
     try:
         server.serve_forever()

@@ -104,8 +104,32 @@ The server also speaks MCP at `POST /mcp` (Streamable HTTP, JSON replies only, n
 
 - Local test: `http://127.0.0.1:<port>/mcp` while `serve` runs.
 - A token without `answers:read` never sees `get_answer`, and a token with no scopes sees no tools. Revoke a token alone with `python3 -m riddles token revoke <id>`.
-- The server accepts only the Host names `localhost`, `127.0.0.1` and `[::1]`, and an `Origin` header must be same-origin or loopback. A public `https://<host>` therefore needs the hosting decision in `docs/decisions/0005-online-server.md` first. Until then, use loopback.
+- The server accepts only the Host names `localhost`, `127.0.0.1` and `[::1]`, plus the names in `RIDDLES_PUBLIC_HOSTS`. An `Origin` header must be same-origin, loopback or one of those names. Public use is set up in [Running behind a tunnel](#running-behind-a-tunnel). Until then, use loopback.
 - `GET` and `DELETE` on `/mcp` return 405. Bodies are limited to 1 MB and must be `application/json`. Batches are refused.
+
+## Running behind a tunnel
+
+`serve` stays on loopback. A tunnel (for example Cloudflare Tunnel) connects to it from the same machine and carries a public hostname to it. The hosting choice is in `docs/decisions/0005-online-server.md` and the naming in `docs/deployment.md`. Placeholders only below:
+
+```sh
+export RIDDLES_PUBLIC_HOSTS='riddles.example.test'   # the Host names the tunnel forwards
+export RIDDLES_TRUST_PROXY=1                          # only behind the tunnel, see below
+python3 -m riddles serve --host 127.0.0.1 --port 8765
+```
+
+- `RIDDLES_PUBLIC_HOSTS`: comma-separated host names, read once at start. Trimmed and lower-cased. Exact match only: no scheme, no port, no wildcard. Empty or invalid entries are ignored. A `Host` header that is not loopback or listed gets 403.
+- `RIDDLES_TRUST_PROXY=1`: the rate limits and the lockout use the address in `CF-Connecting-IP` when it is an IP address, otherwise the connecting address. Set it only when the tunnel is the only way in. Behind a tunnel every connection comes from `127.0.0.1` without it, so one lockout would block every visitor.
+- Limits, per token unless noted. Over a limit the reply is 429 with `Retry-After` (seconds) and `{"error": {"code": "rate_limited", ...}}`:
+
+| Limit | Value | Applies to |
+|---|---|---|
+| Requests | 120 per 60 s | REST API and `/mcp` |
+| Leak checks | 30 per 60 s, in addition to the requests limit | `POST /api/v1/leak-check` and MCP `check_text_for_leaks` (both count together) |
+| Failed sign-ins | 5 failed token checks within 5 min lock the client address out for 5 min | every route, including with a valid token (per client address, not per token) |
+
+- Requests: a socket read timeout of 15 s, and bodies of at most 1 MB. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The app sends no `Strict-Transport-Security`; the edge must set it.
+- `GET /healthz` needs no token and returns `{"status": "ok"}` and nothing else. Use it for the tunnel's health check. It is logged at debug level only.
+- The web UI asks for the access token unless it is opened with the `#token=` fragment. The token is kept in `sessionStorage` only, is checked before it is kept, and is cleared by **Sign out** or by a 401.
 
 ## Backups and restore
 

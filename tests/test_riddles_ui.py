@@ -128,6 +128,14 @@ class RiddleUiTests(unittest.TestCase):
         self.assertIn("history.replaceState", self.app)
         self.assertIn("sessionStorage", self.app)
 
+    def test_index_has_the_sign_in_form(self) -> None:
+        self.assertIn('<section id="auth"', self.index)
+        self.assertIn('<form id="auth-form"', self.index)
+        self.assertIn('<label for="auth-token">Access token</label>', self.index)
+        self.assertRegex(self.index, r'<input id="auth-token"[^>]*type="password"')
+        self.assertRegex(self.index, r'<button type="submit">Sign in</button>')
+        self.assertIn('id="btn-signout"', self.index)
+
     def test_answer_is_masked_behind_reveal(self) -> None:
         self.assertIn("Reveal", self.app)
 

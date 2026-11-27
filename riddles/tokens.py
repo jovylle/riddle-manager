@@ -5,15 +5,21 @@ Gotchas:
   is shown once, at creation. A lost token is replaced, never recovered.
 - A video thread gets `VIDEO_THREAD_SCOPES` (read and episodes:write). Never give it `answers:read`.
 - `issue_ephemeral` makes a token that lives in memory only. `riddles serve` uses it for the UI login.
+- `RateLimiter` is a sliding window per key, in memory only. It holds keys (token names, addresses), never tokens.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import stat
+import threading
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,10 +27,64 @@ from typing import Any
 from .models import ALL_SCOPES, Invalid, NotFound, Principal, with_scopes
 
 PREFIX = "rm_"
+MAX_KEYS = 10_000
 
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class RateLimiter:
+    """At most `limit` hits per key in any `window_seconds`. Thread-safe.
+
+    Memory is bounded: a key with no hits left in the window is dropped, and at most MAX_KEYS keys are
+    tracked. When the cap is reached the least recently used key goes first.
+    """
+
+    def __init__(self, limit: int, window_seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        if limit < 1 or window_seconds <= 0:
+            raise ValueError("limit must be at least 1 and the window must be positive")
+        self.limit = limit
+        self.window = window_seconds
+        self._clock = clock
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        """Record a hit and return True, or return False when the key is at its limit."""
+        with self._lock:
+            now = self._clock()
+            hits = self._prune(key, now)
+            if len(hits) >= self.limit:
+                return False
+            hits.append(now)
+            self._hits[key] = hits  # re-inserts a key that was dropped as empty
+            self._hits.move_to_end(key)
+            if len(self._hits) > MAX_KEYS:
+                self._hits.popitem(last=False)
+            return True
+
+    def retry_after(self, key: str) -> int:
+        """Whole seconds until the key has room again, 0 if it has room now."""
+        with self._lock:
+            now = self._clock()
+            hits = self._prune(key, now)
+            if len(hits) < self.limit:
+                return 0
+            return max(1, math.ceil(hits[0] + self.window - now))
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        """The key's hits still inside the window. Drops the key when none are left."""
+        hits = self._hits.get(key)
+        if hits is None:
+            return deque()
+        while hits and now - hits[0] >= self.window:
+            hits.popleft()
+        if not hits:
+            del self._hits[key]
+            return deque()
+        self._hits.move_to_end(key)
+        return hits
 
 
 class TokenStore:

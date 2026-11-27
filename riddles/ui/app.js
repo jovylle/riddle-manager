@@ -126,23 +126,34 @@ function initToken() {
   return sessionStorage.getItem(TOKEN_KEY) || "";
 }
 
+/* Back to the sign-in screen. Used by a 401, by Sign out and at start-up without a token. */
 function showAuth(message, kind = "info") {
   state.token = "";
   sessionStorage.removeItem(TOKEN_KEY);
   $("#app").hidden = true;
   $("#auth").hidden = false;
+  $("#btn-signout").hidden = true;
   $("#auth-token").value = "";
+  $("#stats").replaceChildren();
   notify(message, kind);
 }
 
-function onAuthSubmit(ev) {
+/* The token is checked with one authenticated read before it is kept. A rejected token is never stored. */
+async function onAuthSubmit(ev) {
   ev.preventDefault();
   const token = $("#auth-token").value.trim();
   if (!token) {
-    notify("Enter a token.", "error");
+    notify("Enter your access token.", "error");
     return;
   }
   state.token = token;
+  try {
+    await api("GET", "/api/v1/me");
+  } catch (err) {
+    state.token = "";
+    if (err.status !== 401) report(err);
+    return;
+  }
   sessionStorage.setItem(TOKEN_KEY, token);
   run(boot);
 }
@@ -177,7 +188,7 @@ async function api(method, template, opts = {}) {
     data = null;
   }
   if (res.status === 401) {
-    showAuth("Token rejected. Paste a valid token to continue.", "error");
+    showAuth("Token rejected. Sign in again to continue.", "error");
     throw new UiError("unauthorized", "Token rejected.", 401);
   }
   if (!res.ok) {
@@ -190,6 +201,7 @@ async function api(method, template, opts = {}) {
 async function boot() {
   $("#auth").hidden = true;
   $("#app").hidden = false;
+  $("#btn-signout").hidden = false;
   await run(loadStats);
   await run(loadRiddles);
   await run(loadSessions);
@@ -867,6 +879,7 @@ function showView(name) {
 
 function bind() {
   $("#auth-form").addEventListener("submit", onAuthSubmit);
+  $("#btn-signout").addEventListener("click", () => showAuth("Signed out. Sign in again to continue."));
   for (const tab of document.querySelectorAll("[data-view]")) {
     tab.addEventListener("click", () => showView(tab.dataset.view));
   }
@@ -894,7 +907,7 @@ function init() {
   bind();
   placeChat();
   if (state.token) boot();
-  else showAuth("Paste your API token to continue.");
+  else showAuth("Enter your access token to continue.");
 }
 
 document.addEventListener("DOMContentLoaded", init);

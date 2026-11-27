@@ -502,6 +502,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise RiddleError(f"refusing to serve on {args.host}: only loopback hosts (127.0.0.1, ::1, localhost)")
     from . import api, mcp
 
+    # Read once, here: the tunnel's public host names, and whether CF-Connecting-IP is trusted (behind the tunnel only).
+    public_hosts = api.parse_public_hosts(_env("RIDDLES_PUBLIC_HOSTS"))
+    trust_proxy = _env("RIDDLES_TRUST_PROXY") == "1"
     tokens = _tokens()
     token = tokens.issue_ephemeral("ui-admin")
     shown = {"localhost": "127.0.0.1", "::1": "[::1]"}.get(args.host, args.host)
@@ -514,7 +517,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             return mcp.handle_http(body, who, core, ai)
 
         print(f"http://{shown}:{args.port}/#token={token}", flush=True)
-        api.serve(core, tokens, ai, chat, args.host, args.port, DEFAULT_VIDEOS, DEFAULT_CAST, mcp_handler=mcp_http)
+        api.serve(core, tokens, ai, chat, args.host, args.port, DEFAULT_VIDEOS, DEFAULT_CAST, mcp_handler=mcp_http,
+                  public_hosts=public_hosts, trust_proxy=trust_proxy)
     return 0
 
 
