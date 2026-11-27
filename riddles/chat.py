@@ -18,7 +18,9 @@ Gotchas:
   sent, because redaction and the model's reply can show whether a typed word was hidden.
 - If a message from a caller without answers:read names a protected term, the stored message, the session title and
   the reply become one fixed placeholder (`Core.shown_message`) and the model is not called at all: a model that got
-  the text with a mark in it could say where the match was. Nothing the caller typed comes back with marks.
+  the text with a mark in it could say where the match was. Nothing the caller typed comes back with marks. The model
+  is also not called when only the term of a stored proposal matched, and then the title is the placeholder too
+  (`Core.chat_title`).
 """
 from __future__ import annotations
 
@@ -62,13 +64,14 @@ class Chat:
         self.core.spend_chat_budget(who, message)
         shown = self.core.shown_message(who, message)  # a placeholder if a caller without answers:read hit a term
         if session_id is None:
-            # Redact the whole message before cutting it to 40 characters, so a cut cannot leave part of an answer.
-            title = shown if shown != message else self.core.redact_for_model(who, message.strip())[:40]
-            session_id = int(self.core.create_session(who, title, riddle_id)["id"])
+            # Whole-field rule for a caller without answers:read, and the whole message is checked before the cut to
+            # 40 characters, so neither a cut nor a proposal term can leave a mark or part of a term in the title.
+            session_id = int(self.core.create_session(who, self.core.chat_title(who, message), riddle_id)["id"])
         history = self.core.messages(who, session_id)[-HISTORY:]
         self.core.add_message(who, session_id, "user", shown)
-        if shown != message:
-            # No model call: whatever text it got would show the match ('reply with the position of the hidden word').
+        if self.core.shown_message(who, message, pending=True) != message:
+            # No model call, also when only a stored proposal's term matched: whatever text it got (with a mark or
+            # without) would show the match ('reply with the position of the hidden word').
             self.core.add_message(who, session_id, "assistant", MESSAGE_HIDDEN)
             return {"session_id": session_id, "reply": MESSAGE_HIDDEN, "changes": []}
         prompt_message = message

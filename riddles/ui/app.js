@@ -672,8 +672,8 @@ function guessesBlock() {
 }
 
 async function loadGuesses() {
-  const list = await api("GET", "/api/v1/riddles/{ref}/wrong-guesses", { vars: { ref: state.riddle.id } });
-  const items = list.map((text) => h("li", {}, h("span", { text }), btn("Remove", () => run(() => removeGuess(text)))));
+  const list = await api("GET", "/api/v1/riddles/{ref}/wrong-guesses", { vars: { ref: state.riddle.id }, query: { items: 1 } });
+  const items = list.map((guess) => h("li", {}, h("span", { text: guess.text }), btn("Remove", () => run(() => removeGuess(guess.id)))));
   $("#guesses").replaceChildren(...(items.length ? items : [h("li", { text: "None yet." })]));
 }
 
@@ -684,8 +684,8 @@ async function addGuess(text) {
   await loadGuesses();
 }
 
-async function removeGuess(text) {
-  await api("DELETE", "/api/v1/riddles/{ref}/wrong-guesses", { vars: { ref: state.riddle.id }, body: { text } });
+async function removeGuess(id) {
+  await api("DELETE", "/api/v1/riddles/{ref}/wrong-guesses", { vars: { ref: state.riddle.id }, body: { id } });
   await loadGuesses();
 }
 

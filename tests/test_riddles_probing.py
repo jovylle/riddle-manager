@@ -212,7 +212,7 @@ class DecidedOnceTests(Base):
         self.assertEqual(self.core.conn.execute("SELECT decided FROM chat_message ORDER BY id").fetchall()[-1][0], 0)
 
     def test_migration_seven_adds_the_flag_and_the_principal_with_a_safe_default(self) -> None:
-        self.assertEqual(len(db.MIGRATIONS), 7)
+        self.assertGreaterEqual(len(db.MIGRATIONS), 7)
         conn = connect(":memory:")
         try:
             conn.execute("INSERT INTO chat_session (title, created_at) VALUES ('t', 't')")

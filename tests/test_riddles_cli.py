@@ -49,6 +49,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code_added, 0)
         self.assertIn(f"created {code}", out)
 
+    def test_token_reset_quota_prints_a_count_only(self) -> None:
+        self.run_cli("init")
+        conn = cli.db.connect(self.home / "riddles.db")
+        conn.execute("INSERT INTO stored_quota (principal, units, terms) VALUES ('ann', 37, 2)")
+        conn.close()
+        code, out, _ = self.run_cli("token", "reset-quota", "ann")
+        self.assertEqual(code, 0)
+        self.assertIn("37", out)
+        code, out, _ = self.run_cli("token", "reset-quota", "ann")
+        self.assertIn("cleared 0", out)
+
     def test_init_creates_the_database(self) -> None:
         code, out, _ = self.run_cli("init")
         self.assertEqual(code, 0)

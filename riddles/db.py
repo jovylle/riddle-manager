@@ -164,6 +164,17 @@ MIGRATIONS: list[str] = [
     ALTER TABLE chat_session ADD COLUMN decided INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE pending_change ADD COLUMN principal TEXT NOT NULL DEFAULT ''
     """,
+    # Lifetime counters per principal name that has no answers:read: stored free-text units and terms (answers and
+    # aliases) added. The owner clears one with `token reset-quota`. A riddle records the principal that created it,
+    # for the cap on riddles created per day (NULL for rows from before).
+    """
+    CREATE TABLE stored_quota (
+        principal TEXT PRIMARY KEY,
+        units INTEGER NOT NULL DEFAULT 0,
+        terms INTEGER NOT NULL DEFAULT 0
+    );
+    ALTER TABLE riddle ADD COLUMN created_by TEXT
+    """,
 ]
 
 

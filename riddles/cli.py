@@ -482,6 +482,13 @@ def cmd_token_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_token_reset_quota(args: argparse.Namespace) -> int:
+    """Clear the stored-text quota of one token name (see Core.reset_quota). Prints a count only."""
+    with _database() as core:
+        print(f"cleared {core.reset_quota(admin(), args.name)} stored units for that name")
+    return 0
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -691,6 +698,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = token_sub.add_parser("revoke", help="revoke a token by id")
     p.set_defaults(func=cmd_token_revoke)
     p.add_argument("id")
+    p = token_sub.add_parser("reset-quota", help="clear the stored-text quota of a token name (admin)")
+    p.set_defaults(func=cmd_token_reset_quota)
+    p.add_argument("name")
 
     p = add("serve", cmd_serve, "run the local web UI and REST API (loopback only)")
     p.add_argument("--host", default="127.0.0.1")

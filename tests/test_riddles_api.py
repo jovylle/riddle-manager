@@ -271,6 +271,15 @@ class RiddleLifecycleTests(ServerCase):
         self.assertEqual(self.boss("DELETE", f"/api/v1/riddles/{rid}/wrong-guesses", body={"text": "stone"}).data(),
                          [])
 
+    def test_wrong_guesses_list_with_ids_and_remove_by_id(self) -> None:
+        rid = self.make()
+        self.boss("POST", f"/api/v1/riddles/{rid}/wrong-guesses", body={"text": "stone"})
+        items = self.boss("GET", f"/api/v1/riddles/{rid}/wrong-guesses?items=1").data()
+        self.assertEqual([i["text"] for i in items], ["stone"])
+        gone = self.boss("DELETE", f"/api/v1/riddles/{rid}/wrong-guesses", body={"id": items[0]["id"]})
+        self.assertEqual(gone.data(), [])
+        self.assertEqual(self.boss("DELETE", f"/api/v1/riddles/{rid}/wrong-guesses", body={"id": "x"}).status, 422)
+
     def test_a_guess_that_is_the_answer_is_422_and_not_echoed(self) -> None:
         rid = self.make()
         resp = self.boss("POST", f"/api/v1/riddles/{rid}/wrong-guesses", body={"text": ANSWER})

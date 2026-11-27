@@ -46,6 +46,11 @@ def _needle(term: str) -> str:
     return normalise(term)[0]
 
 
+def forget_terms() -> None:
+    """Drop the normalised forms kept by `_needle`, so a decrypted term does not outlive the cache or the key."""
+    _needle.cache_clear()
+
+
 def find_hits(text: str, terms: list[str]) -> list[dict[str, int]]:
     """Every occurrence of any term, as {start, end} in `text` (end exclusive). Sorted, no term echoed."""
     flat, index = normalise(text)

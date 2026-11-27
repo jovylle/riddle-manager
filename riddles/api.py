@@ -507,6 +507,8 @@ def h_posted(call: Call) -> Reply:
 
 
 def h_wrong_list(call: Call) -> Reply:
+    if call.query_bool("items"):  # with ids, so a guess can be removed without comparing its text
+        return _json_reply(200, call.app.core.wrong_guess_items(call.who, call.ref("ref")))
     return _json_reply(200, call.app.core.wrong_guesses(call.who, call.ref("ref")))
 
 
@@ -515,8 +517,11 @@ def h_wrong_add(call: Call) -> Reply:
 
 
 def h_wrong_remove(call: Call) -> Reply:
-    text = _str_req(call.body(), "text")
-    return _json_reply(200, call.app.core.remove_wrong_guess(call.who, call.ref("ref"), text))
+    """By `id` (preferred) or by `text`. The same answer whether or not a guess was removed."""
+    body = call.body()
+    guess_id = _int_opt(body, "id")
+    guess: int | str = guess_id if guess_id is not None else _str_req(body, "text")
+    return _json_reply(200, call.app.core.remove_wrong_guess(call.who, call.ref("ref"), guess))
 
 
 def h_leak_check(call: Call) -> Reply:

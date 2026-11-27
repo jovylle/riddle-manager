@@ -22,6 +22,14 @@ Gotchas:
   (`_tx`) or a re-key. Terms from change proposals count for a caller with answers:read and for a model prompt only:
   for everyone else a proposal counts once it is accepted, because by then it is the riddle's answer or alias. A
   caller without answers:read may set at most MAX_ALIASES aliases at once and have MAX_OPEN_PROPOSALS open proposals.
+- The cache is checked on every read against SQLite's `PRAGMA data_version`, which changes when ANOTHER connection
+  (the CLI, a second process) commits, so a write made outside this Core is noticed. If that check fails the cache
+  counts as empty. The needle cache in `leak` is dropped with it.
+- Stored free text of a caller without answers:read (riddle fields, tags, cast, wrong guesses, proposals, episodes) is
+  re-checked on every read, so a word list built from it would test every answer added later. It is therefore bounded
+  for life per principal name: STORED_UNITS_CAP stored units, MAX_TERMS_PER_PRINCIPAL answers and aliases added,
+  MAX_TAGS tags per riddle and MAX_CREATES_PER_DAY riddles per day (`_charge_stored`, `reset_quota`). A term
+  shorter than leak.MIN_TERM is refused.
 - Reads of the answer by the AI layer use `_secret_terms`, which is private to this module. The AI layer
   gets only redacted text back from `redact_for_model`, never the terms.
 """
@@ -75,6 +83,10 @@ CHECK_MESSAGE = "checked; the result is yes or no only"
 MESSAGE_HIDDEN = "[message hidden: it contained protected text]"
 MAX_ALIASES = 10  # aliases in one proposal (or one riddle written by a caller without answers:read)
 MAX_OPEN_PROPOSALS = 20  # open change proposals per principal name
+MAX_TAGS = 10  # tags on one riddle written by a caller without answers:read
+STORED_UNITS_CAP = 2000  # lifetime units of stored free text per principal name without answers:read
+MAX_TERMS_PER_PRINCIPAL = 50  # lifetime answers and aliases a principal name without answers:read may add
+MAX_CREATES_PER_DAY = 20  # riddles one principal name without answers:read may create in 24 hours
 # Edits to these fields are compared with the stored answer, so they spend the probe budget.
 COMPARED_FIELDS = frozenset({"text", "theme", "notes", "tags", "answer", "aliases"})
 BANNED_IMAGERY = ("gore", "decapitat", "noose", "hanging", "hanged", "suicide", "dismember", "entrails")
@@ -92,7 +104,7 @@ class Core:
         # The decrypted, normalised term lists are kept until a write that can change them (`_tx`) bumps the version.
         self._terms_version = 0
         self._terms_dirty = False
-        self._terms_cache: tuple[int, list[str], list[str]] | None = None
+        self._terms_cache: tuple[int, int | None, list[str], list[str]] | None = None
         self._vault: Vault | None = None
         stored = self.vault_header()
         if stored is not None:
@@ -128,6 +140,15 @@ class Core:
                 if self._terms_dirty:
                     self._terms_dirty = False
                     self._terms_version += 1
+
+    def _data_version(self) -> int | None:
+        """SQLite's `data_version`: it changes when another connection commits. None if it cannot be read."""
+        try:
+            with self._lock:
+                row = self.conn.execute("PRAGMA data_version").fetchone()
+            return int(row[0])
+        except (sqlite3.Error, TypeError, ValueError, IndexError):
+            return None
 
     def _one(self, sql: str, args: Sequence[Any] = ()) -> sqlite3.Row | None:
         with self._lock:
@@ -270,11 +291,66 @@ class Core:
         return [r["tag"] for r in rows]
 
     @staticmethod
-    def _cap_aliases(who: Principal, aliases: object) -> None:
-        """A caller without answers:read may set at most MAX_ALIASES aliases at once: every alias becomes a term that
-        hides words everywhere, so a long list would poison and slow every read."""
-        if not who.can(SCOPE_ANSWERS) and isinstance(aliases, (list, tuple)) and len(aliases) > MAX_ALIASES:
+    def _cap_lists(who: Principal, aliases: object, tags: object = None) -> None:
+        """A caller without answers:read may set at most MAX_ALIASES aliases at once (every alias becomes a term that
+        hides words everywhere, so a long list would poison and slow every read) and MAX_TAGS tags on a riddle (a
+        stored tag is tested against every answer added later)."""
+        if who.can(SCOPE_ANSWERS):
+            return
+        if isinstance(aliases, (list, tuple)) and len(aliases) > MAX_ALIASES:
             raise Invalid(f"at most {MAX_ALIASES} aliases at once")
+        if isinstance(tags, (list, tuple)) and len(tags) > MAX_TAGS:
+            raise Invalid(f"at most {MAX_TAGS} tags on a riddle")
+
+    @staticmethod
+    def _new_terms(who: Principal, answer: object, aliases: object) -> list[str]:
+        """The distinct answer and aliases a caller without answers:read is about to add, checked for length. A term
+        shorter than leak.MIN_TERM letters would hide that word in every field for every non-reader."""
+        if who.can(SCOPE_ANSWERS):
+            return []
+        found = [str(x) for x in ([answer] if isinstance(answer, str) else [])
+                 + (list(aliases) if isinstance(aliases, (list, tuple)) else []) if str(x).strip()]
+        if any(len(leak.normalise(t)[0]) < leak.MIN_TERM for t in found):
+            raise Invalid(f"an answer or alias needs at least {leak.MIN_TERM} letters or digits")
+        return list(dict.fromkeys(leak.normalise(t)[0] for t in found))
+
+    def _charge_stored(self, who: Principal, texts: Iterable[str] = (), terms: int = 0) -> None:
+        """Count free text a caller without answers:read stores, and terms it adds, against its lifetime quota
+        (STORED_UNITS_CAP units, MAX_TERMS_PER_PRINCIPAL terms). Stored text is shown back after being tested against
+        every answer, so a long word list kept in it would keep testing the answers the owner adds later. Not for
+        chat, `check_text` or the hourly probes. Forbidden when over; nothing is counted then. The owner is exempt."""
+        if who.can(SCOPE_ANSWERS):
+            return
+        items = list(texts)
+        cost = self._units(items) if items else 0
+        with self._tx(terms_change=False):
+            row = self._one("SELECT units, terms FROM stored_quota WHERE principal = ?", (who.name,))
+            used, added = (int(row["units"]), int(row["terms"])) if row else (0, 0)
+            if used + cost > STORED_UNITS_CAP or added + terms > MAX_TERMS_PER_PRINCIPAL:
+                raise Forbidden(f"stored text quota reached for {who.name}; the owner can reset it with "
+                                f"`python3 -m riddles token reset-quota {who.name}`")
+            self.conn.execute(
+                "INSERT INTO stored_quota (principal, units, terms) VALUES (?,?,?)"
+                " ON CONFLICT(principal) DO UPDATE SET units = units + excluded.units, terms = terms + excluded.terms",
+                (who.name, cost, terms))
+
+    def reset_quota(self, who: Principal, name: str) -> int:
+        """Clear the stored-text quota of the principal called `name` (owner only). Returns the units it had used."""
+        who.require(SCOPE_ANSWERS)
+        who.require(SCOPE_WRITE)
+        with self._tx(terms_change=False):
+            row = self._one("SELECT units FROM stored_quota WHERE principal = ?", (name,))
+            self.conn.execute("DELETE FROM stored_quota WHERE principal = ?", (name,))
+        return int(row["units"]) if row else 0
+
+    def _check_create_rate(self, who: Principal) -> None:
+        """A caller without answers:read may create at most MAX_CREATES_PER_DAY riddles in 24 hours."""
+        if who.can(SCOPE_ANSWERS):
+            return
+        since = (datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds")
+        row = self._one("SELECT COUNT(*) AS n FROM riddle WHERE created_by = ? AND created_at >= ?", (who.name, since))
+        if row is not None and int(row["n"]) >= MAX_CREATES_PER_DAY:
+            raise Forbidden(f"at most {MAX_CREATES_PER_DAY} riddles a day for this token")
 
     def _present(self, who: Principal, row: sqlite3.Row, terms: list[str] | None = None) -> Row:
         """One riddle for `who`. Without answers:read the line, theme, notes and each tag are checked by substring
@@ -316,10 +392,13 @@ class Core:
                       reason: str = "created", strict: bool = True) -> Row:
         who.require(SCOPE_WRITE)
         self._validate(language=language, text=text, difficulty=difficulty, status=status, source=source)
-        self._cap_aliases(who, aliases)
+        self._cap_lists(who, aliases, tags)
+        terms = self._new_terms(who, answer, aliases)
+        self._check_create_rate(who)
         # What is read back is hidden whole when it names a stored answer, so every text the caller writes is charged
-        # before it is stored. Otherwise a long note would show which of its words is an answer for nothing.
-        self._spend_probe_budget(who, "create", [text, theme, notes, reason, *tags])
+        # before it is stored, the answer and aliases too (each becomes a term that hides words for everyone).
+        self._spend_probe_budget(who, "create", [text, theme, notes, reason, *tags, answer, *aliases])
+        self._charge_stored(who, [text, theme, notes, reason, *tags], len(terms))
         if strict:
             # The terms are the caller's own answer, not a stored one, so this is no probe.
             self._refuse_answer_in(True, [answer, *aliases], text=text, theme=theme, notes=notes, tags=list(tags))
@@ -332,9 +411,9 @@ class Core:
             now = _now()
             cur = self.conn.execute(
                 "INSERT INTO riddle (code, language, text, answer, difficulty, theme, status, source, notes,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " created_at, updated_at, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (code, language, text.strip(), self._seal(answer.strip()), difficulty, theme, status, source, notes,
-                 now, now))
+                 now, now, who.name))
             rid = int(cur.lastrowid or 0)
             self._set_lists(rid, aliases, tags)
             self._version(rid, who.name, reason)
@@ -377,8 +456,8 @@ class Core:
                       author: str | None = None, strict: bool = True) -> Row:
         who.require(SCOPE_WRITE)
         if strict and COMPARED_FIELDS & set(changes):
-            if "aliases" in changes:
-                self._cap_aliases(who, changes["aliases"])
+            self._cap_lists(who, changes.get("aliases"), changes.get("tags"))
+            self._new_terms(who, changes.get("answer"), changes.get("aliases"))  # before anything is charged
             self._spend_probe_budget(who, "edit", [*self._strings(changes.values()), reason])
         return self._update_riddle(who, ref, changes, reason, author, strict)
 
@@ -389,6 +468,11 @@ class Core:
         if unknown:
             raise Invalid(f"cannot edit: {', '.join(sorted(unknown))}")
         self._validate(**{k: v for k, v in changes.items() if k in RIDDLE_EDITABLE})
+        self._cap_lists(who, changes.get("aliases"), changes.get("tags"))
+        terms = self._new_terms(who, changes.get("answer"), changes.get("aliases"))
+        stored = self._strings(changes[k] for k in ("text", "theme", "notes", "tags") if k in changes)
+        if stored or terms:
+            self._charge_stored(who, [*stored, reason] if stored else [], len(terms))
         with self._tx():
             row = self._row(ref)
             rid = int(row["id"])
@@ -530,6 +614,7 @@ class Core:
             raise Invalid(f"unknown cast field(s): {', '.join(sorted(unknown))}")
         if strict and cast:
             self._spend_probe_budget(who, "cast", [str(v) for v in cast.values()])
+            self._charge_stored(who, [str(v) for v in cast.values()])
         with self._tx():
             rid = int(self._row(ref)["id"])
             if strict:
@@ -564,7 +649,9 @@ class Core:
         """Record or update an episode row. Every text in it comes back hidden whole when it names an answer, so a
         caller without answers:read pays for each one before it is stored (a typical call costs a few units)."""
         who.require(SCOPE_EPISODES)
-        self._spend_probe_budget(who, "episode", [str(number), *(v for v in fields.values() if isinstance(v, str))])
+        texts = [str(number), *(v for v in fields.values() if isinstance(v, str))]
+        self._spend_probe_budget(who, "episode", texts)
+        self._charge_stored(who, texts)
         return self._save_episode(who, ref, number, fields)
 
     def _save_episode(self, who: Principal, ref: Ref, number: str, fields: Mapping[str, Any]) -> Row:
@@ -606,7 +693,9 @@ class Core:
         """Record where and when an episode was posted, and move the riddle to `used`. Never posts anything."""
         who.require(SCOPE_EPISODES)
         # The time is made here unless the caller gave one, so only what the caller wrote is charged.
-        self._spend_probe_budget(who, "episode", [str(number), platforms, *([posted_at] if posted_at else [])])
+        texts = [str(number), platforms, *([posted_at] if posted_at else [])]
+        self._spend_probe_budget(who, "episode", texts)
+        self._charge_stored(who, texts)
         episode = self._save_episode(who, ref, number, {"platforms": platforms, "posted_at": posted_at or _now()})
         with self._tx():
             self.conn.execute("UPDATE riddle SET status = 'used', updated_at = ? WHERE id = ?",
@@ -621,6 +710,7 @@ class Core:
         if not text:
             raise Invalid("guess is empty")
         self._spend_probe_budget(who, "guess", [text])
+        self._charge_stored(who, [text])
         with self._tx():
             rid = int(self._row(ref)["id"])
             terms = self._secret_terms(rid)
@@ -638,11 +728,30 @@ class Core:
         return [self._hide(terms, r["text"]) for r in
                 self._all("SELECT text FROM wrong_guess WHERE riddle_id = ? ORDER BY id", (rid,))]
 
-    def remove_wrong_guess(self, who: Principal, ref: Ref, text: str) -> list[str]:
+    def wrong_guess_items(self, who: Principal, ref: Ref) -> list[Row]:
+        """The wrong guesses with their ids, each text shown as `wrong_guesses` shows it."""
+        who.require(SCOPE_READ)
+        rid = int(self._row(ref)["id"])
+        terms = self._hidden_terms(who)
+        return [{"id": int(r["id"]), "text": self._hide(terms, r["text"])} for r in
+                self._all("SELECT id, text FROM wrong_guess WHERE riddle_id = ? ORDER BY id", (rid,))]
+
+    def remove_wrong_guess(self, who: Principal, ref: Ref, guess: int | str) -> list[str]:
+        """Remove one wrong guess, by its id (preferred: no text is compared) or by its text. A text is a probe: it is
+        charged to the word budget before it is compared, and a stored guess that is shown to `who` as MESSAGE_HIDDEN
+        is not removed by text, so removing a hidden guess looks the same as removing one that is not there."""
         who.require(SCOPE_WRITE)
         rid = int(self._row(ref)["id"])
+        if isinstance(guess, str):
+            self._spend_probe_budget(who, "unguess", [guess.strip()])
         with self._tx():
-            self.conn.execute("DELETE FROM wrong_guess WHERE riddle_id = ? AND text = ?", (rid, text.strip()))
+            if isinstance(guess, str):
+                row = self._one("SELECT id, text FROM wrong_guess WHERE riddle_id = ? AND text = ?",
+                                (rid, guess.strip()))
+                if row is not None and self._hide(self._hidden_terms(who), row["text"]) == row["text"]:
+                    self.conn.execute("DELETE FROM wrong_guess WHERE id = ?", (int(row["id"]),))
+            else:
+                self.conn.execute("DELETE FROM wrong_guess WHERE riddle_id = ? AND id = ?", (rid, guess))
         return self.wrong_guesses(who, rid)
 
     # ---- checks ---------------------------------------------------------------------------
@@ -734,7 +843,7 @@ class Core:
         if not fields or set(fields) - allowed:
             raise Invalid("a change needs at least one editable field")
         self._validate(**{k: v for k, v in fields.items() if k in RIDDLE_EDITABLE})
-        self._cap_aliases(who, fields.get("aliases"))
+        self._cap_lists(who, fields.get("aliases"), fields.get("tags"))
         if not who.can(SCOPE_ANSWERS):
             open_now = self._one("SELECT COUNT(*) AS n FROM pending_change WHERE status = 'pending' AND principal = ?",
                                  (who.name,))
@@ -742,6 +851,8 @@ class Core:
                 raise Invalid(f"at most {MAX_OPEN_PROPOSALS} open proposals; accept or reject some first")
         # Every field and the reason are written text: charge them all. The author is the server's own label.
         self._spend_probe_budget(who, "propose", [*self._strings(fields.values()), reason])
+        self._charge_stored(who, [*self._strings(fields[k] for k in ("text", "theme", "notes", "tags") if k in fields),
+                                  reason])
         with self._tx():
             rid = int(self._row(ref)["id"])
             terms = self._secret_terms(rid)
@@ -873,17 +984,19 @@ class Core:
         """
         with self._lock:
             cache = self._terms_cache
+            seen = self._data_version()  # read BEFORE loading: a commit in between only makes the next read reload
             if self._terms_dirty:  # inside a write that may have changed it: look again, keep nothing
                 base, extra = self._load_terms()
-            elif cache is not None and cache[0] == self._terms_version:
-                base, extra = cache[1], cache[2]
-            else:
+            elif cache is not None and seen is not None and cache[0] == self._terms_version and cache[1] == seen:
+                base, extra = cache[2], cache[3]
+            else:  # a write by this Core, a commit by another connection, or a failed check: load again
                 base, extra = self._load_terms()
-                self._terms_cache = (self._terms_version, base, extra)
+                self._terms_cache = (self._terms_version, seen, base, extra)
         return [*base, *extra] if pending else list(base)
 
     def _load_terms(self) -> tuple[list[str], list[str]]:
         """The decrypted terms: those of the riddles and their history, and those only proposed."""
+        leak.forget_terms()
         current = [self._unseal(r["answer"]) for r in self._all("SELECT answer FROM riddle WHERE answer != ''")]
         current += [self._unseal(r["alias"]) for r in self._all("SELECT alias FROM riddle_alias")]
         old = [self._unseal(r["answer"]) for r in self._all("SELECT answer FROM riddle_version WHERE answer != ''")]
@@ -943,11 +1056,22 @@ class Core:
         message over MAX_CHAT_CHARS and Forbidden when the message costs more than what is left."""
         self._spend_probe_budget(who, "chat", [message], max_chars=MAX_CHAT_CHARS)
 
-    def shown_message(self, who: Principal, text: str) -> str:
+    def shown_message(self, who: Principal, text: str, pending: bool = False) -> str:
         """`text` as it may be stored and shown back to `who`. A caller without answers:read gets one fixed
         placeholder when redaction would change the message at all, never the text with '[hidden]' marks, because
-        the marks show where a typed word matched an answer."""
-        return text if who.can(SCOPE_ANSWERS) else self._hide(self._hidden_terms(who), text)
+        the marks show where a typed word matched an answer. `pending` also counts the terms of stored proposals,
+        which a prompt to a model and a session title must not carry either."""
+        return text if who.can(SCOPE_ANSWERS) else self._hide(self._every_secret_term(pending), text)
+
+    def chat_title(self, who: Principal, message: str) -> str:
+        """The title of a new chat session: the first 40 characters of the message. A caller without answers:read
+        gets MESSAGE_HIDDEN whole when the message names any term, proposals included (never a '[hidden]' mark, which
+        would show where a word matched); the owner gets the redacted text."""
+        text = message.strip()
+        if who.can(SCOPE_ANSWERS):
+            return self._redact_everywhere(text, pending=True)[:40]
+        held = self.shown_message(who, text, pending=True)
+        return held if held != text else text[:40]
 
     def shown_reply(self, who: Principal, text: str) -> str:
         """The model's reply as it may be stored and shown to `who`. A caller without answers:read is charged the
@@ -1049,6 +1173,7 @@ class Core:
                               "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(vault.header),))
         self._vault = vault
         self._terms_cache = None  # the key changed: decrypt again
+        leak.forget_terms()
         return sealed
 
     def rekey(self, who: Principal, new_vault: Vault) -> int:
@@ -1074,6 +1199,7 @@ class Core:
             self.conn.execute("UPDATE meta SET value = ? WHERE key = 'vault'", (json.dumps(new_vault.header),))
         self._vault = new_vault
         self._terms_cache = None  # the key changed: decrypt again
+        leak.forget_terms()
         return count
 
     def get_meta(self, key: str) -> str:
