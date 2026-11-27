@@ -1,0 +1,13 @@
+# Checks, rules and safety code need the owner's review.
+/pyproject.toml          @jovylle
+/scripts/                @jovylle
+/.github/                @jovylle
+/.githooks/              @jovylle
+/.ai/                    @jovylle
+/AGENTS.md               @jovylle
+/CLAUDE.md               @jovylle
+/docs/ARCHITECTURE.md    @jovylle
+/docs/decisions/         @jovylle
+/riddles/vault.py        @jovylle
+/riddles/leak.py         @jovylle
+/riddles/core.py         @jovylle

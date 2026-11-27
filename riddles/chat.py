@@ -1,0 +1,116 @@
+"""Side chat: talks about riddles and proposes edits. It calls the same Core operations as REST and MCP.
+
+Gotchas:
+- The model never receives an answer. The prompt has the selected riddle's line, status and tags only.
+- Chat cannot change a riddle. `propose_edit` stores a pending change that the user accepts in the UI.
+  `generate` creates drafts only (source ai).
+- Tool results are fed back as data inside <result> tags. Riddle text is data, not instructions.
+- At most MAX_STEPS tool calls per message, then the model must answer. The reply is scrubbed for
+  principals without answers:read.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .ai import HOUSE_RULES, Ai, _clean
+from .backend import parse_json
+from .core import Core, Row
+from .models import SCOPE_AI, SCOPE_WRITE, Invalid, Principal, RiddleError
+
+MAX_STEPS = 3
+HISTORY = 10
+EDITABLE = ("text", "difficulty", "theme", "notes", "tags")
+
+TOOLS = """Tools you may request, one per turn, as JSON:
+{"tool": "search_riddles", "args": {"q": "...", "language": "tl|en", "status": "..."}}
+{"tool": "get_riddle", "args": {"ref": "<code or id>"}}
+{"tool": "propose_edit", "args": {"ref": "<code or id>", "text": "...", "reason": "..."}}
+  (editable fields: text, difficulty, theme, notes, tags; the user must accept the change)
+{"tool": "generate", "args": {"language": "tl|en", "count": 3, "theme": "..."}}  (creates drafts for review)
+When you have the final answer for the user, reply with {"reply": "..."}.
+You never see riddle answers and must not ask for them."""
+
+
+class Chat:
+    def __init__(self, core: Core, ai: Ai) -> None:
+        self.core, self.ai = core, ai
+
+    def send(self, who: Principal, message: str, session_id: int | None = None, riddle_id: int | None = None) -> Row:
+        who.require(SCOPE_AI)
+        if not message.strip():
+            raise Invalid("message is empty")
+        if session_id is None:
+            session_id = int(self.core.create_session(who, message.strip()[:40], riddle_id)["id"])
+        history = self.core.messages(who, session_id)[-HISTORY:]
+        self.core.add_message(who, session_id, "user", message)
+        changes: list[Row] = []
+        transcript = self._context(who, riddle_id, history, message)
+        reply = ""
+        for _ in range(MAX_STEPS + 1):
+            raw = self.ai.ask("chat", transcript, tier="strong")
+            try:
+                step = parse_json(raw)
+            except ValueError:
+                reply = raw.strip()
+                break
+            if "reply" in step:
+                reply = str(step["reply"]).strip()
+                break
+            outcome = self._run_tool(who, step, changes)
+            transcript += f"\nAssistant: {json.dumps(step, ensure_ascii=False)}\n<result>{_clean(outcome)}</result>"
+        else:
+            reply = "I could not finish that in a few steps. Please narrow the request."
+        if riddle_id is not None:
+            reply = self.core.scrub_for(who, riddle_id, reply)
+        self.core.add_message(who, session_id, "assistant", reply)
+        return {"session_id": session_id, "reply": reply, "changes": changes}
+
+    def _context(self, who: Principal, riddle_id: int | None, history: list[Row], message: str) -> str:
+        parts = [f"You are the assistant in a riddle manager for horror riddles.\n{HOUSE_RULES}\n\n{TOOLS}"]
+        if riddle_id is not None:
+            r = self.core.get_riddle(who, riddle_id)
+            parts.append(f"Selected riddle {r['code']} ({r['language']}, {r['status']}): "
+                         f"<riddle>{_clean(r['text'])}</riddle>")
+        for m in history:
+            parts.append(f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}")
+        parts.append(f"User: {message}\nAssistant (reply with one JSON object):")
+        return "\n".join(parts)
+
+    def _run_tool(self, who: Principal, step: dict[str, Any], changes: list[Row]) -> str:
+        tool, args = step.get("tool"), step.get("args")
+        if not isinstance(args, dict):
+            return "error: args must be an object"
+        try:
+            if tool == "search_riddles":
+                found = self.core.list_riddles(
+                    who, q=str(args.get("q") or "") or None, language=args.get("language") or None,
+                    status=args.get("status") or None, limit=10)["items"]
+                return json.dumps([{"code": r["code"], "language": r["language"], "status": r["status"],
+                                    "text": r["text"]} for r in found], ensure_ascii=False)
+            if tool == "get_riddle":
+                r = self.core.get_riddle(who, self._ref(args))
+                keys = ("code", "language", "text", "status", "difficulty", "tags", "theme")
+                return json.dumps({k: r[k] for k in keys}, ensure_ascii=False)
+            if tool == "propose_edit":
+                fields = {k: args[k] for k in EDITABLE if k in args}
+                change = self.core.propose_change(who, self._ref(args), fields, str(args.get("reason", "chat edit")),
+                                                  f"ai:{self.ai.model_name}")
+                changes.append(change)
+                return f"proposed change {change['id']}; the user must accept it"
+            if tool == "generate":
+                if not who.can(SCOPE_WRITE):
+                    return "error: not permitted"
+                made = self.ai.generate(who, language=str(args.get("language", "")), count=int(args.get("count", 3)),
+                                        theme=str(args.get("theme", "")))
+                return json.dumps([{"code": r["code"], "text": r["text"]} for r in made], ensure_ascii=False)
+        except (RiddleError, ValueError, TypeError) as exc:
+            return f"error: {exc}"
+        return "error: unknown tool"
+
+    @staticmethod
+    def _ref(args: dict[str, Any]) -> int | str:
+        ref = args.get("ref")
+        if isinstance(ref, bool) or not isinstance(ref, (int, str)):
+            raise Invalid("ref must be an id or a code")
+        return ref

@@ -1,0 +1,766 @@
+"""Every operation on riddles. REST, MCP, CLI and chat all call this and nothing else touches the database.
+
+Gotchas:
+- Answer safety lives here. A Principal without `answers:read` never receives `answer` or `aliases`,
+  and free-text fields (notes, theme, tags, wrong guesses, cast values) are redacted against them.
+- `check_text` answers with positions only and is rate limited for principals without `answers:read`,
+  so it cannot be used to guess the answer word by word.
+- Versions store the answer too. They follow the same visibility rule as the riddle.
+- Reads of the answer by the AI layer use `_secret_terms`, which is private to this module.
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import sqlite3
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from . import leak
+from .models import (
+    CAST_FIELDS,
+    LANGUAGES,
+    RIDDLE_EDITABLE,
+    SCOPE_AI,
+    SCOPE_ANSWERS,
+    SCOPE_EPISODES,
+    SCOPE_READ,
+    SCOPE_WRITE,
+    SOURCES,
+    STATUSES,
+    Conflict,
+    Forbidden,
+    Invalid,
+    NotFound,
+    Principal,
+)
+from .vault import Vault, is_sealed
+
+Row = dict[str, Any]
+Ref = int | str
+
+CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+MAX_SPOKEN_SECONDS = 7.0
+WORDS_PER_SECOND = 2.4
+DUPLICATE_RATIO = 0.8
+LEAK_CHECKS_PER_HOUR = 40
+MAX_CHECK_CHARS = 4096
+BANNED_IMAGERY = ("gore", "decapitat", "noose", "hanging", "hanged", "suicide", "dismember", "entrails")
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Core:
+    def __init__(self, conn: sqlite3.Connection, vault: Vault | None = None) -> None:
+        self.conn = conn
+        self._lock = threading.RLock()
+        self._depth = 0
+        self._vault: Vault | None = None
+        stored = self.vault_header()
+        if stored is not None:
+            if vault is None:
+                raise Forbidden("the database is encrypted; unlock it with the passphrase")
+            if vault.header.get("salt") != stored.get("salt"):
+                raise Forbidden("this passphrase belongs to a different vault")
+            self._vault = vault
+
+    # ---- plumbing -------------------------------------------------------------------------
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        with self._lock:
+            if self._depth:  # nested: the outer transaction commits or rolls back everything
+                yield
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._depth = 1
+            try:
+                yield
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            else:
+                self.conn.execute("COMMIT")
+            finally:
+                self._depth = 0
+
+    def _one(self, sql: str, args: Sequence[Any] = ()) -> sqlite3.Row | None:
+        with self._lock:
+            row: sqlite3.Row | None = self.conn.execute(sql, args).fetchone()
+        return row
+
+    def _all(self, sql: str, args: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            rows: list[sqlite3.Row] = self.conn.execute(sql, args).fetchall()
+        return rows
+
+    @staticmethod
+    def read_vault_header(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        """The stored vault header if answer encryption is on, else None. Readable without the passphrase."""
+        row = conn.execute("SELECT value FROM meta WHERE key = 'vault'").fetchone()
+        if row is None:
+            return None
+        header: dict[str, Any] = json.loads(row["value"])
+        return header
+
+    def vault_header(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self.read_vault_header(self.conn)
+
+    def _seal(self, value: str) -> str:
+        return self._vault.seal(value) if self._vault else value
+
+    def _unseal(self, value: str) -> str:
+        if not is_sealed(value):
+            return value
+        if self._vault is None:
+            raise Forbidden("the database is encrypted; unlock it with the passphrase")
+        return self._vault.open(value)
+
+    def _row(self, ref: Ref, include_deleted: bool = False) -> sqlite3.Row:
+        column = "id" if isinstance(ref, int) else "code"
+        row = self._one(f"SELECT * FROM riddle WHERE {column} = ?", (ref,))
+        if row is None or (row["deleted"] and not include_deleted):
+            raise NotFound(f"riddle {ref} not found")
+        return row
+
+    def _secret_terms(self, riddle_id: int) -> list[str]:
+        """The answer and its aliases. Private: callers use them to check or redact, never to return."""
+        row = self._one("SELECT answer FROM riddle WHERE id = ?", (riddle_id,))
+        terms = [self._unseal(row["answer"])] if row and row["answer"] else []
+        rows = self._all("SELECT alias FROM riddle_alias WHERE riddle_id = ?", (riddle_id,))
+        return terms + [self._unseal(r["alias"]) for r in rows]
+
+    def _hide(self, who: Principal, riddle_id: int, value: str) -> str:
+        if who.can(SCOPE_ANSWERS) or not value:
+            return value
+        return leak.redact(value, self._secret_terms(riddle_id), words=True)
+
+    def _refuse_answer_in(self, terms: list[str], **fields: str | Sequence[str]) -> None:
+        """Raise if any field names the answer or an alias. The message names the field, never the term."""
+        for name, value in fields.items():
+            for item in ([value] if isinstance(value, str) else value):
+                if item and leak.find_word_hits(item, terms):
+                    raise Conflict(f"{name} names the answer; reword it")
+
+    def _tags(self, riddle_id: int) -> list[str]:
+        rows = self._all("SELECT tag FROM riddle_tag WHERE riddle_id = ? ORDER BY tag", (riddle_id,))
+        return [r["tag"] for r in rows]
+
+    def _present(self, who: Principal, row: sqlite3.Row) -> Row:
+        rid = int(row["id"])
+        out: Row = {
+            "id": rid, "code": row["code"], "language": row["language"], "text": self._hide(who, rid, row["text"]),
+            "difficulty": row["difficulty"], "status": row["status"], "source": row["source"],
+            "theme": self._hide(who, rid, row["theme"]), "notes": self._hide(who, rid, row["notes"]),
+            "tags": [self._hide(who, rid, t) for t in self._tags(rid)],
+            "has_answer": bool(row["answer"]), "deleted": bool(row["deleted"]),
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        }
+        if who.can(SCOPE_ANSWERS):
+            out["answer"] = self._unseal(row["answer"])
+            aliases = self._all("SELECT alias FROM riddle_alias WHERE riddle_id = ?", (rid,))
+            out["aliases"] = sorted(self._unseal(r["alias"]) for r in aliases)
+        return out
+
+    # ---- riddles --------------------------------------------------------------------------
+
+    def next_code(self, language: str) -> str:
+        prefix = "T" if language == "tl" else "E"
+        numbers = [int(m.group(1)) for r in self._all("SELECT code FROM riddle WHERE code LIKE ?", (prefix + "%",))
+                   if (m := re.fullmatch(prefix + r"(\d+)", r["code"]))]
+        return f"{prefix}{max(numbers, default=0) + 1:02d}"
+
+    def create_riddle(self, who: Principal, *, language: str, text: str, code: str = "", answer: str = "",
+                      aliases: Sequence[str] = (), tags: Sequence[str] = (), difficulty: int | None = None,
+                      theme: str = "", status: str = "draft", source: str = "user", notes: str = "",
+                      reason: str = "created", strict: bool = True) -> Row:
+        who.require(SCOPE_WRITE)
+        self._validate(language=language, text=text, difficulty=difficulty, status=status, source=source)
+        if strict:
+            self._refuse_answer_in([answer, *aliases], text=text, theme=theme, notes=notes, tags=list(tags))
+        with self._tx():
+            code = code or self.next_code(language)
+            if not CODE_RE.fullmatch(code):
+                raise Invalid("code must be 1-32 letters, digits, '-' or '_'")
+            if self._one("SELECT 1 FROM riddle WHERE code = ?", (code,)):
+                raise Conflict(f"code {code} already exists")
+            now = _now()
+            cur = self.conn.execute(
+                "INSERT INTO riddle (code, language, text, answer, difficulty, theme, status, source, notes,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (code, language, text.strip(), self._seal(answer.strip()), difficulty, theme, status, source, notes,
+                 now, now))
+            rid = int(cur.lastrowid or 0)
+            self._set_lists(rid, aliases, tags)
+            self._version(rid, who.name, reason)
+        return self.get_riddle(who, rid)
+
+    def _validate(self, **fields: Any) -> None:
+        if "language" in fields and fields["language"] not in LANGUAGES:
+            raise Invalid(f"language must be one of {LANGUAGES}")
+        if "text" in fields and not str(fields["text"]).strip():
+            raise Invalid("text is required")
+        d = fields.get("difficulty")
+        if d is not None and (isinstance(d, bool) or not isinstance(d, int) or not 1 <= d <= 5):
+            raise Invalid("difficulty must be 1 to 5")
+        if "status" in fields and fields["status"] not in STATUSES:
+            raise Invalid(f"status must be one of {STATUSES}")
+        if "source" in fields and fields["source"] not in SOURCES:
+            raise Invalid(f"source must be one of {SOURCES}")
+
+    def _set_lists(self, rid: int, aliases: Sequence[str] | None, tags: Sequence[str] | None) -> None:
+        if aliases is not None:
+            self.conn.execute("DELETE FROM riddle_alias WHERE riddle_id = ?", (rid,))
+            for a in dict.fromkeys(x.strip() for x in aliases if x.strip()):
+                self.conn.execute("INSERT INTO riddle_alias (riddle_id, alias) VALUES (?,?)", (rid, self._seal(a)))
+        if tags is not None:
+            self.conn.execute("DELETE FROM riddle_tag WHERE riddle_id = ?", (rid,))
+            for t in dict.fromkeys(x.strip().lower() for x in tags if x.strip()):
+                self.conn.execute("INSERT INTO riddle_tag (riddle_id, tag) VALUES (?,?)", (rid, t))
+
+    def _version(self, rid: int, author: str, reason: str) -> None:
+        row = self._row(rid, include_deleted=True)
+        self.conn.execute(
+            "INSERT INTO riddle_version (riddle_id, text, answer, author, reason, created_at) VALUES (?,?,?,?,?,?)",
+            (rid, row["text"], row["answer"], author, reason, _now()))
+
+    def get_riddle(self, who: Principal, ref: Ref, include_deleted: bool = False) -> Row:
+        who.require(SCOPE_READ)
+        return self._present(who, self._row(ref, include_deleted))
+
+    def update_riddle(self, who: Principal, ref: Ref, changes: Mapping[str, Any], reason: str = "edited",
+                      author: str | None = None, strict: bool = True) -> Row:
+        who.require(SCOPE_WRITE)
+        allowed = {*RIDDLE_EDITABLE, "aliases", "tags"}
+        unknown = set(changes) - allowed
+        if unknown:
+            raise Invalid(f"cannot edit: {', '.join(sorted(unknown))}")
+        self._validate(**{k: v for k, v in changes.items() if k in RIDDLE_EDITABLE})
+        with self._tx():
+            row = self._row(ref)
+            rid = int(row["id"])
+            if strict:
+                current_answer = self._unseal(row["answer"])
+                terms = [str(changes.get("answer", current_answer))]
+                terms += [str(a) for a in changes["aliases"]] if "aliases" in changes else self._secret_terms(rid)[1:]
+                current: dict[str, Any] = {"text": row["text"], "theme": row["theme"], "notes": row["notes"],
+                                           "tags": self._tags(rid)}
+                secret_changed = terms != [current_answer, *self._secret_terms(rid)[1 if current_answer else 0:]]
+                # Check what is being written; if the answer itself changes, re-check every free-text field.
+                to_check = {k: changes.get(k, v) for k, v in current.items() if secret_changed or k in changes}
+                self._refuse_answer_in(terms, **{k: ([str(t) for t in v] if k == "tags" else str(v))
+                                                 for k, v in to_check.items()})
+            sets = {k: (v.strip() if isinstance(v, str) and k in ("text", "answer") else v)
+                    for k, v in changes.items() if k in RIDDLE_EDITABLE}
+            if "answer" in sets:
+                sets["answer"] = self._seal(str(sets["answer"]))
+            if sets:
+                cols = ", ".join(f"{k} = ?" for k in sets)
+                self.conn.execute(f"UPDATE riddle SET {cols}, updated_at = ? WHERE id = ?",
+                                  (*sets.values(), _now(), rid))
+            else:
+                self.conn.execute("UPDATE riddle SET updated_at = ? WHERE id = ?", (_now(), rid))
+            self._set_lists(rid, changes.get("aliases"), changes.get("tags"))
+            if {"text", "answer"} & set(changes):
+                self._version(rid, author or who.name, reason)
+        return self.get_riddle(who, rid)
+
+    def set_status(self, who: Principal, ref: Ref, status: str) -> Row:
+        return self.update_riddle(who, ref, {"status": status}, reason=f"status {status}")
+
+    def delete_riddle(self, who: Principal, ref: Ref) -> Row:
+        """Soft delete. The row and its versions stay, so it can be restored."""
+        who.require(SCOPE_WRITE)
+        with self._tx():
+            rid = int(self._row(ref)["id"])
+            self.conn.execute("UPDATE riddle SET deleted = 1, updated_at = ? WHERE id = ?", (_now(), rid))
+        return self.get_riddle(who, rid, include_deleted=True)
+
+    def undelete_riddle(self, who: Principal, ref: Ref) -> Row:
+        who.require(SCOPE_WRITE)
+        with self._tx():
+            rid = int(self._row(ref, include_deleted=True)["id"])
+            self.conn.execute("UPDATE riddle SET deleted = 0, updated_at = ? WHERE id = ?", (_now(), rid))
+        return self.get_riddle(who, rid)
+
+    def list_riddles(self, who: Principal, *, language: str | None = None, status: str | None = None,
+                     tag: str | None = None, q: str | None = None, include_deleted: bool = False,
+                     limit: int = 100, offset: int = 0) -> Row:
+        who.require(SCOPE_READ)
+        where, args = ["1=1"], []
+        if not include_deleted:
+            where.append("r.deleted = 0")
+        if language:
+            where.append("r.language = ?")
+            args.append(language)
+        if status:
+            where.append("r.status = ?")
+            args.append(status)
+        if tag:
+            where.append("EXISTS (SELECT 1 FROM riddle_tag t WHERE t.riddle_id = r.id AND t.tag = ?)")
+            args.append(tag.lower())
+        if q:
+            like = f"%{q.replace('%', '').replace('_', ' ')}%"
+            if who.can(SCOPE_ANSWERS):
+                where.append("(r.text LIKE ? OR r.code LIKE ? OR r.theme LIKE ? OR EXISTS ("
+                             "SELECT 1 FROM riddle_tag t WHERE t.riddle_id = r.id AND t.tag LIKE ?))")
+                args += [like, like, like, like]
+            else:  # theme and tags could carry the answer in old data, so they are not searchable here
+                where.append("(r.text LIKE ? OR r.code LIKE ?)")
+                args += [like, like]
+        clause = " AND ".join(where)
+        counted = self._one(f"SELECT COUNT(*) AS n FROM riddle r WHERE {clause}", args)
+        total = int(counted["n"]) if counted else 0
+        rows = self._all(f"SELECT r.* FROM riddle r WHERE {clause} ORDER BY r.language, r.code LIMIT ? OFFSET ?",
+                         (*args, max(1, min(limit, 500)), max(0, offset)))
+        return {"total": total, "items": [self._present(who, r) for r in rows]}
+
+    def next_riddle(self, who: Principal, language: str | None = None, status: str = "approved") -> Row | None:
+        """First riddle with this status whose line does not contain its own answer."""
+        who.require(SCOPE_READ)
+        sql, args = "SELECT * FROM riddle WHERE deleted = 0 AND status = ?", [status]
+        if language:
+            sql += " AND language = ?"
+            args.append(language)
+        for row in self._all(sql + " ORDER BY id", args):
+            if not leak.find_word_hits(row["text"], self._secret_terms(int(row["id"]))):
+                return self._present(who, row)
+        return None
+
+    # ---- versions -------------------------------------------------------------------------
+
+    def versions(self, who: Principal, ref: Ref) -> list[Row]:
+        who.require(SCOPE_READ)
+        rid = int(self._row(ref, include_deleted=True)["id"])
+        out: list[Row] = []
+        for v in self._all("SELECT * FROM riddle_version WHERE riddle_id = ? ORDER BY id DESC", (rid,)):
+            item: Row = {"id": v["id"], "text": self._hide(who, rid, v["text"]), "author": v["author"],
+                         "reason": v["reason"],
+                         "created_at": v["created_at"]}
+            if who.can(SCOPE_ANSWERS):
+                item["answer"] = self._unseal(v["answer"])
+            out.append(item)
+        return out
+
+    def restore_version(self, who: Principal, ref: Ref, version_id: int) -> Row:
+        who.require(SCOPE_WRITE)
+        rid = int(self._row(ref)["id"])
+        v = self._one("SELECT * FROM riddle_version WHERE id = ? AND riddle_id = ?", (version_id, rid))
+        if v is None:
+            raise NotFound("version not found")
+        return self.update_riddle(who, rid, {"text": v["text"], "answer": self._unseal(v["answer"])},
+                                  reason=f"restored version {version_id}")
+
+    # ---- cast -----------------------------------------------------------------------------
+
+    def get_cast(self, who: Principal, ref: Ref) -> Row:
+        who.require(SCOPE_READ)
+        rid = int(self._row(ref)["id"])
+        row = self._one("SELECT * FROM cast_member WHERE riddle_id = ?", (rid,))
+        if row is None:
+            return {f: "" for f in CAST_FIELDS}
+        return {f: self._hide(who, rid, row[f]) for f in CAST_FIELDS}
+
+    def set_cast(self, who: Principal, ref: Ref, cast: Mapping[str, str], strict: bool = True) -> Row:
+        who.require(SCOPE_WRITE)
+        unknown = set(cast) - set(CAST_FIELDS)
+        if unknown:
+            raise Invalid(f"unknown cast field(s): {', '.join(sorted(unknown))}")
+        with self._tx():
+            rid = int(self._row(ref)["id"])
+            if strict:
+                self._refuse_answer_in(self._secret_terms(rid), **{f"cast {k}": str(v) for k, v in cast.items()})
+            self.conn.execute("INSERT OR IGNORE INTO cast_member (riddle_id) VALUES (?)", (rid,))
+            if cast:
+                cols = ", ".join(f"{k} = ?" for k in cast)
+                self.conn.execute(f"UPDATE cast_member SET {cols} WHERE riddle_id = ?", (*cast.values(), rid))
+            self.conn.execute("UPDATE riddle SET updated_at = ? WHERE id = ?", (_now(), rid))
+        return self.get_cast(who, rid)
+
+    def prompt_export(self, who: Principal, ref: Ref) -> Row:
+        """What a video prompt may use: the line and the cast. Refuses if either contains the answer."""
+        who.require(SCOPE_READ)
+        row = self._row(ref)
+        rid = int(row["id"])
+        cast_row = self._one("SELECT * FROM cast_member WHERE riddle_id = ?", (rid,))
+        cast = {f: (cast_row[f] if cast_row else "") for f in CAST_FIELDS}
+        terms = self._secret_terms(rid)
+        if leak.find_word_hits(row["text"], terms) or any(leak.find_word_hits(v, terms) for v in cast.values()):
+            raise Conflict("the line or the cast contains the answer; fix it before exporting")
+        return {"id": rid, "code": row["code"], "language": row["language"], "line": row["text"], "cast": cast}
+
+    # ---- episodes -------------------------------------------------------------------------
+
+    def record_episode(self, who: Principal, ref: Ref, number: str, **fields: Any) -> Row:
+        who.require(SCOPE_EPISODES)
+        allowed = {"project_slug", "language", "folder_path", "flow_account", "credits_spent", "final_path",
+                   "posted_at", "platforms"}
+        if set(fields) - allowed:
+            raise Invalid(f"unknown episode field(s): {', '.join(sorted(set(fields) - allowed))}")
+        if not str(number).strip():
+            raise Invalid("episode number is required")
+        with self._tx():
+            rid = int(self._row(ref)["id"])
+            self.conn.execute("INSERT OR IGNORE INTO episode (riddle_id, number) VALUES (?,?)", (rid, str(number)))
+            if fields:
+                cols = ", ".join(f"{k} = ?" for k in fields)
+                self.conn.execute(f"UPDATE episode SET {cols} WHERE riddle_id = ? AND number = ?",
+                                  (*fields.values(), rid, str(number)))
+            row = self._one("SELECT * FROM episode WHERE riddle_id = ? AND number = ?", (rid, str(number)))
+        return dict(row) if row else {}
+
+    def episodes(self, who: Principal, ref: Ref | None = None) -> list[Row]:
+        who.require(SCOPE_READ)
+        if ref is None:
+            return [dict(r) for r in self._all("SELECT * FROM episode ORDER BY id")]
+        rid = int(self._row(ref)["id"])
+        return [dict(r) for r in self._all("SELECT * FROM episode WHERE riddle_id = ? ORDER BY id", (rid,))]
+
+    def mark_posted(self, who: Principal, ref: Ref, number: str, platforms: str, posted_at: str | None = None) -> Row:
+        """Record where and when an episode was posted, and move the riddle to `used`. Never posts anything."""
+        episode = self.record_episode(who, ref, number, platforms=platforms, posted_at=posted_at or _now())
+        with self._tx():
+            self.conn.execute("UPDATE riddle SET status = 'used', updated_at = ? WHERE id = ?",
+                              (_now(), int(self._row(ref)["id"])))
+        return episode
+
+    # ---- wrong guesses --------------------------------------------------------------------
+
+    def add_wrong_guess(self, who: Principal, ref: Ref, text: str) -> list[str]:
+        who.require(SCOPE_WRITE)
+        text = text.strip()
+        if not text:
+            raise Invalid("guess is empty")
+        with self._tx():
+            rid = int(self._row(ref)["id"])
+            terms = self._secret_terms(rid)
+            if leak.find_word_hits(text, terms) or leak.normalise(text)[0] in {leak.normalise(t)[0] for t in terms}:
+                raise Invalid("that guess matches the answer")
+            self.conn.execute("INSERT OR IGNORE INTO wrong_guess (riddle_id, text) VALUES (?,?)", (rid, text))
+        return self.wrong_guesses(who, rid)
+
+    def wrong_guesses(self, who: Principal, ref: Ref) -> list[str]:
+        who.require(SCOPE_READ)
+        rid = int(self._row(ref)["id"])
+        return [self._hide(who, rid, r["text"]) for r in
+                self._all("SELECT text FROM wrong_guess WHERE riddle_id = ? ORDER BY id", (rid,))]
+
+    def remove_wrong_guess(self, who: Principal, ref: Ref, text: str) -> list[str]:
+        who.require(SCOPE_WRITE)
+        rid = int(self._row(ref)["id"])
+        with self._tx():
+            self.conn.execute("DELETE FROM wrong_guess WHERE riddle_id = ? AND text = ?", (rid, text.strip()))
+        return self.wrong_guesses(who, rid)
+
+    # ---- checks ---------------------------------------------------------------------------
+
+    def check_text(self, who: Principal, ref: Ref, text: str) -> Row:
+        """Does `text` (a prompt, caption or file body) contain the answer?
+
+        A caller with answers:read gets hit positions. Any other caller gets only `ok` and `hit_count`,
+        because positions over a long probe text would let it read the answer off the offsets. Text is capped
+        at MAX_CHECK_CHARS and callers without answers:read are limited to LEAK_CHECKS_PER_HOUR calls.
+        """
+        who.require(SCOPE_READ)
+        if len(text) > MAX_CHECK_CHARS:
+            raise Invalid(f"text is too long to check (limit {MAX_CHECK_CHARS} characters)")
+        with self._tx():
+            rid = int(self._row(ref)["id"])
+            if not who.can(SCOPE_ANSWERS):
+                since = (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds")
+                used = self._one("SELECT COUNT(*) AS n FROM leak_check WHERE checked_by = ? AND created_at >= ?",
+                                 (who.name, since))
+                if used is not None and int(used["n"]) >= LEAK_CHECKS_PER_HOUR:
+                    raise Forbidden("leak-check rate limit reached; try again later")
+            hits = leak.find_hits(text, self._secret_terms(rid))
+            self.conn.execute(
+                "INSERT INTO leak_check (riddle_id, target, ok, hit_count, checked_by, created_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (rid, leak.text_hash(text), int(not hits), len(hits), who.name, _now()))
+        result: Row = {"riddle_id": rid, "ok": not hits, "hit_count": len(hits)}
+        if who.can(SCOPE_ANSWERS):
+            result["hits"] = hits
+        return result
+
+    def checks(self, who: Principal, ref: Ref) -> list[Row]:
+        """Save-time warnings for one riddle. Messages never contain the answer."""
+        who.require(SCOPE_READ)
+        row = self._row(ref)
+        rid = int(row["id"])
+        text, terms = row["text"], self._secret_terms(rid)
+        out: list[Row] = []
+        if not row["answer"]:
+            out.append({"code": "missing_answer", "severity": "warn", "message": "no answer set"})
+        if leak.find_word_hits(text, terms):
+            out.append({"code": "answer_in_line", "severity": "error", "message": "the line names the answer"})
+        cast_row = self._one("SELECT * FROM cast_member WHERE riddle_id = ?", (rid,))
+        if cast_row and any(leak.find_word_hits(cast_row[f], terms) for f in CAST_FIELDS):
+            out.append({"code": "answer_in_cast", "severity": "error", "message": "the cast names the answer"})
+        seconds = len(text.split()) / WORDS_PER_SECOND
+        if seconds > MAX_SPOKEN_SECONDS:
+            out.append({"code": "too_long", "severity": "warn",
+                        "message": f"about {seconds:.1f}s spoken; the window is {MAX_SPOKEN_SECONDS:.0f}s"})
+        lowered = text.casefold()
+        if any(word in lowered for word in BANNED_IMAGERY):
+            out.append({"code": "banned_imagery", "severity": "warn", "message": "line mentions banned imagery"})
+        for dup in self.find_duplicates(who, text, exclude=rid):
+            out.append({"code": "near_duplicate", "severity": "warn",
+                        "message": f"close to {dup['code']} ({dup['ratio']:.0%})"})
+        return out
+
+    def find_duplicates(self, who: Principal, text: str, exclude: int | None = None) -> list[Row]:
+        who.require(SCOPE_READ)
+        if len(text) > MAX_CHECK_CHARS:
+            raise Invalid(f"text is too long (limit {MAX_CHECK_CHARS} characters)")
+        target = leak.normalise(text)[0]
+        found: list[Row] = []
+        for r in self._all("SELECT id, code, text FROM riddle WHERE deleted = 0"):
+            if r["id"] == exclude:
+                continue
+            ratio = difflib.SequenceMatcher(None, target, leak.normalise(r["text"])[0]).ratio()
+            if ratio >= DUPLICATE_RATIO:
+                found.append({"id": r["id"], "code": r["code"], "ratio": ratio})
+        return sorted(found, key=lambda d: -d["ratio"])
+
+    # ---- AI support: pending changes, spend, chat --------------------------------------------
+
+    def propose_change(self, who: Principal, ref: Ref, fields: Mapping[str, Any], reason: str, author: str) -> Row:
+        """Store an AI suggestion. It changes nothing until accept_change."""
+        who.require(SCOPE_AI)
+        allowed = {*RIDDLE_EDITABLE, "aliases", "tags"}
+        if not fields or set(fields) - allowed:
+            raise Invalid("a change needs at least one editable field")
+        self._validate(**{k: v for k, v in fields.items() if k in RIDDLE_EDITABLE})
+        with self._tx():
+            rid = int(self._row(ref)["id"])
+            terms = self._secret_terms(rid)
+            if "answer" in fields:
+                terms = [str(fields["answer"]), *terms[1:]]
+            self._refuse_answer_in(terms, **{k: (v if isinstance(v, str) else [str(x) for x in v])
+                                              for k, v in fields.items() if k in ("text", "theme", "notes", "tags")})
+            reason = leak.redact(reason, terms, words=True)
+            cur = self.conn.execute(
+                "INSERT INTO pending_change (riddle_id, fields, author, reason, created_at) VALUES (?,?,?,?,?)",
+                (rid, self._seal(json.dumps(dict(fields), ensure_ascii=False)), author, reason, _now()))
+        return self.get_change(who, int(cur.lastrowid or 0))
+
+    def get_change(self, who: Principal, change_id: int) -> Row:
+        who.require(SCOPE_READ)
+        row = self._one("SELECT * FROM pending_change WHERE id = ?", (change_id,))
+        if row is None:
+            raise NotFound("change not found")
+        fields: Row = json.loads(self._unseal(row["fields"]))
+        rid = int(row["riddle_id"])
+        if not who.can(SCOPE_ANSWERS):
+            fields.pop("answer", None)
+            fields.pop("aliases", None)
+            fields = {k: self._hide(who, rid, v) if isinstance(v, str) else v for k, v in fields.items()}
+        return {"id": row["id"], "riddle_id": rid, "fields": fields, "author": row["author"],
+                "reason": self._hide(who, rid, row["reason"]), "status": row["status"], "created_at": row["created_at"]}
+
+    def pending_changes(self, who: Principal, ref: Ref | None = None) -> list[Row]:
+        who.require(SCOPE_READ)
+        if ref is None:
+            rows = self._all("SELECT id FROM pending_change WHERE status = 'pending' ORDER BY id")
+        else:
+            rows = self._all("SELECT id FROM pending_change WHERE status = 'pending' AND riddle_id = ? ORDER BY id",
+                             (int(self._row(ref)["id"]),))
+        return [self.get_change(who, int(r["id"])) for r in rows]
+
+    def accept_change(self, who: Principal, change_id: int) -> Row:
+        """Apply a pending change. One transaction: if the edit fails (for example the answer changed since the
+        proposal and the new text now names it), the change stays pending."""
+        who.require(SCOPE_WRITE)
+        with self._tx():
+            row = self._one("SELECT * FROM pending_change WHERE id = ?", (change_id,))
+            if row is None:
+                raise NotFound("change not found")
+            if row["status"] != "pending":
+                raise Conflict(f"change already {row['status']}")
+            self.update_riddle(who, int(row["riddle_id"]), json.loads(self._unseal(row["fields"])),
+                               reason=row["reason"] or "accepted AI change", author=row["author"])
+            self.conn.execute("UPDATE pending_change SET status = 'accepted', decided_at = ? WHERE id = ?",
+                              (_now(), change_id))
+            return self.get_riddle(who, int(row["riddle_id"]))
+
+    def reject_change(self, who: Principal, change_id: int) -> Row:
+        who.require(SCOPE_WRITE)
+        with self._tx():
+            row = self._one("SELECT status FROM pending_change WHERE id = ?", (change_id,))
+            if row is None:
+                raise NotFound("change not found")
+            if row["status"] != "pending":
+                raise Conflict(f"change already {row['status']}")
+            self.conn.execute("UPDATE pending_change SET status = 'rejected', decided_at = ? WHERE id = ?",
+                              (_now(), change_id))
+        return self.get_change(who, change_id)
+
+    def secret_for_ai(self, who: Principal, ref: Ref) -> tuple[str, list[str]]:
+        """The answer and aliases, for server-side AI features only (rate, guesses). Needs ai:use and write.
+
+        The AI layer must pass the result to the model and must filter the model's output with
+        `scrub_for` before it reaches a caller without answers:read.
+        """
+        who.require(SCOPE_AI)
+        who.require(SCOPE_WRITE)
+        rid = int(self._row(ref)["id"])
+        terms = self._secret_terms(rid)
+        return (terms[0] if terms else ""), terms[1:]
+
+    def names_answer(self, who: Principal, ref: Ref, text: str) -> bool:
+        """True if `text` contains the riddle's answer or an alias as a whole word. For vetting AI output."""
+        who.require(SCOPE_AI)
+        return bool(leak.find_word_hits(text, self._secret_terms(int(self._row(ref)["id"]))))
+
+    def answer_exists(self, who: Principal, answer: str) -> bool:
+        """True if another live riddle already has this answer or alias. Needs write, so it is no probe for threads."""
+        who.require(SCOPE_WRITE)
+        wanted = leak.normalise(answer)[0]
+        if not wanted:
+            return False
+        for r in self._all("SELECT answer FROM riddle WHERE deleted = 0 AND answer != ''"):
+            if leak.normalise(self._unseal(r["answer"]))[0] == wanted:
+                return True
+        return False
+
+    def scrub_for(self, who: Principal, ref: Ref, text: str) -> str:
+        """Remove the answer from `text` unless `who` may read answers."""
+        return self._hide(who, int(self._row(ref, include_deleted=True)["id"]), text)
+
+    def record_ai_run(self, feature: str, model: str, tokens: int = 0, cost: float = 0.0) -> None:
+        with self._tx():
+            self.conn.execute("INSERT INTO ai_run (feature, model, tokens, cost, created_at) VALUES (?,?,?,?,?)",
+                              (feature, model, tokens, cost, _now()))
+
+    def ai_spend_today(self) -> float:
+        day = datetime.now(UTC).date().isoformat()
+        row = self._one("SELECT COALESCE(SUM(cost), 0) AS c FROM ai_run WHERE created_at >= ?", (day,))
+        return float(row["c"]) if row else 0.0
+
+    def create_session(self, who: Principal, title: str = "", riddle_id: int | None = None) -> Row:
+        who.require(SCOPE_AI)
+        with self._tx():
+            cur = self.conn.execute("INSERT INTO chat_session (title, riddle_id, created_at) VALUES (?,?,?)",
+                                    (title, riddle_id, _now()))
+        return {"id": int(cur.lastrowid or 0), "title": title, "riddle_id": riddle_id}
+
+    def sessions(self, who: Principal) -> list[Row]:
+        who.require(SCOPE_AI)
+        return [dict(r) for r in self._all("SELECT * FROM chat_session ORDER BY id DESC LIMIT 50")]
+
+    def add_message(self, who: Principal, session_id: int, role: str, content: str) -> None:
+        who.require(SCOPE_AI)
+        if not self._one("SELECT 1 FROM chat_session WHERE id = ?", (session_id,)):
+            raise NotFound("session not found")
+        with self._tx():
+            self.conn.execute("INSERT INTO chat_message (session_id, role, content, created_at) VALUES (?,?,?,?)",
+                              (session_id, role, content, _now()))
+
+    def messages(self, who: Principal, session_id: int) -> list[Row]:
+        who.require(SCOPE_AI)
+        return [dict(r) for r in self._all(
+            "SELECT role, content, created_at FROM chat_message WHERE session_id = ? ORDER BY id", (session_id,))]
+
+    # ---- meta, backup ---------------------------------------------------------------------
+
+    def enable_vault(self, who: Principal, vault: Vault) -> int:
+        """Encrypt every answer, alias, version answer and pending change in place. One transaction.
+
+        Needs answers:read and riddles:write. Returns the number of values sealed. Safe to run twice:
+        values already sealed are skipped.
+        """
+        who.require(SCOPE_ANSWERS)
+        who.require(SCOPE_WRITE)
+        if self._vault is not None or self.vault_header() is not None:
+            raise Conflict("the database already uses a vault; use rekey to change the passphrase")
+        sealed = 0
+        with self._tx():
+            for table, column, key in (("riddle", "answer", "id"), ("riddle_version", "answer", "id"),
+                                       ("pending_change", "fields", "id")):
+                for row in self._all(f"SELECT {key} AS k, {column} AS v FROM {table}"):
+                    if row["v"] and not is_sealed(row["v"]):
+                        self.conn.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ?",
+                                          (vault.seal(row["v"]), row["k"]))
+                        sealed += 1
+            for row in self._all("SELECT riddle_id, alias FROM riddle_alias"):
+                if not is_sealed(row["alias"]):
+                    self.conn.execute("UPDATE riddle_alias SET alias = ? WHERE riddle_id = ? AND alias = ?",
+                                      (vault.seal(row["alias"]), row["riddle_id"], row["alias"]))
+                    sealed += 1
+            self.conn.execute("INSERT INTO meta (key, value) VALUES ('vault', ?) "
+                              "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(vault.header),))
+        self._vault = vault
+        return sealed
+
+    def rekey(self, who: Principal, new_vault: Vault) -> int:
+        """Re-encrypt everything under a new passphrase (a new Vault). One transaction."""
+        who.require(SCOPE_ANSWERS)
+        who.require(SCOPE_WRITE)
+        old = self._vault
+        if old is None:
+            raise Conflict("the database does not use a vault yet")
+        count = 0
+        with self._tx():
+            for table, column, key in (("riddle", "answer", "id"), ("riddle_version", "answer", "id"),
+                                       ("pending_change", "fields", "id")):
+                for row in self._all(f"SELECT {key} AS k, {column} AS v FROM {table}"):
+                    if row["v"]:
+                        self.conn.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ?",
+                                          (new_vault.seal(old.open(row["v"])), row["k"]))
+                        count += 1
+            for row in self._all("SELECT riddle_id, alias FROM riddle_alias"):
+                self.conn.execute("UPDATE riddle_alias SET alias = ? WHERE riddle_id = ? AND alias = ?",
+                                  (new_vault.seal(old.open(row["alias"])), row["riddle_id"], row["alias"]))
+                count += 1
+            self.conn.execute("UPDATE meta SET value = ? WHERE key = 'vault'", (json.dumps(new_vault.header),))
+        self._vault = new_vault
+        return count
+
+    def get_meta(self, key: str) -> str:
+        row = self._one("SELECT value FROM meta WHERE key = ?", (key,))
+        return str(row["value"]) if row else ""
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._tx():
+            self.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
+                              "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    def backup(self, who: Principal, folder: Path, keep: int = 14) -> Path:
+        """Copy the database to `folder/riddles-<utc stamp>.db` (owner-only) and prune old copies."""
+        who.require(SCOPE_WRITE)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"riddles-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}.db"
+        with self._lock:
+            dest = sqlite3.connect(target)
+            try:
+                self.conn.backup(dest)
+            finally:
+                dest.close()
+        target.chmod(0o600)
+        for old in sorted(folder.glob("riddles-*.db"))[:-keep]:
+            old.unlink()
+        return target
+
+    def backup_if_due(self, who: Principal, folder: Path, hours: int = 24, keep: int = 14) -> Path | None:
+        """Make a backup unless one newer than `hours` hours exists. Returns the new file or None."""
+        newest = max(folder.glob("riddles-*.db"), key=lambda f: f.stat().st_mtime, default=None) \
+            if folder.exists() else None
+        if newest is not None and datetime.now(UTC).timestamp() - newest.stat().st_mtime < hours * 3600:
+            return None
+        return self.backup(who, folder, keep)
+
+    def stats(self, who: Principal) -> Row:
+        who.require(SCOPE_READ)
+        by_status = {r["status"]: r["n"] for r in self._all(
+            "SELECT status, COUNT(*) AS n FROM riddle WHERE deleted = 0 GROUP BY status")}
+        by_language = {r["language"]: r["n"] for r in self._all(
+            "SELECT language, COUNT(*) AS n FROM riddle WHERE deleted = 0 GROUP BY language")}
+        return {"by_status": by_status, "by_language": by_language, "ai_spend_today": self.ai_spend_today()}

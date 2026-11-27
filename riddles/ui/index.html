@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Riddle Manager</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <h1>Riddle Manager</h1>
+    <dl class="stats" id="stats" aria-label="Riddles by status"></dl>
+    <p class="spend">AI spend today: <span id="spend">0.00</span></p>
+    <div class="top-actions">
+      <button type="button" id="btn-backup">Backup</button>
+      <button type="button" id="btn-import">Import</button>
+    </div>
+  </header>
+
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+
+  <section id="auth" class="auth" aria-labelledby="auth-title" hidden>
+    <h2 id="auth-title">Sign in with a token</h2>
+    <p>Paste your Riddle Manager API token. It is kept only for this browser tab.</p>
+    <form id="auth-form" class="row">
+      <label for="auth-token">API token</label>
+      <input id="auth-token" name="token" type="password" autocomplete="off" required>
+      <button type="submit">Use token</button>
+    </form>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <div class="layout">
+      <div class="main-col">
+        <nav class="tabs" role="tablist" aria-label="Views">
+          <button type="button" role="tab" id="tab-riddles" aria-controls="view-riddles" aria-selected="true" data-view="riddles">Riddles</button>
+          <button type="button" role="tab" id="tab-review" aria-controls="view-review" aria-selected="false" data-view="review">Review drafts</button>
+          <button type="button" role="tab" id="tab-chat" aria-controls="view-chat" aria-selected="false" data-view="chat">Chat</button>
+        </nav>
+
+        <main id="main">
+          <section id="view-riddles" role="tabpanel" aria-labelledby="tab-riddles" class="view">
+            <form id="filters" class="filters" role="search">
+              <label>Language
+                <select id="f-language">
+                  <option value="">All</option>
+                  <option value="tl">Tagalog (tl)</option>
+                  <option value="en">English (en)</option>
+                </select>
+              </label>
+              <label>Status
+                <select id="f-status">
+                  <option value="">All</option>
+                  <option value="draft">draft</option>
+                  <option value="approved">approved</option>
+                  <option value="in_production">in production</option>
+                  <option value="used">used</option>
+                  <option value="retired">retired</option>
+                </select>
+              </label>
+              <label>Tag <input id="f-tag" type="search" autocomplete="off"></label>
+              <label>Search <input id="f-q" type="search" autocomplete="off"></label>
+              <button type="button" id="btn-new">New riddle</button>
+            </form>
+            <div class="table-wrap">
+              <table id="riddle-table">
+                <caption class="sr-only">Riddles. Select a row to open it.</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Code</th>
+                    <th scope="col">Line</th>
+                    <th scope="col">Language</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Difficulty</th>
+                    <th scope="col">Tags</th>
+                  </tr>
+                </thead>
+                <tbody id="riddle-rows"></tbody>
+              </table>
+            </div>
+            <nav class="pager" aria-label="Pages">
+              <button type="button" id="btn-prev">Previous</button>
+              <span id="page-info" aria-live="polite"></span>
+              <button type="button" id="btn-next">Next</button>
+            </nav>
+          </section>
+
+          <section id="view-review" role="tabpanel" aria-labelledby="tab-review" class="view" hidden>
+            <form id="gen-form" class="row" aria-label="Generate drafts">
+              <label>Language
+                <select id="gen-language">
+                  <option value="tl">Tagalog (tl)</option>
+                  <option value="en">English (en)</option>
+                </select>
+              </label>
+              <label>Count <input id="gen-count" type="number" min="1" max="10" value="5" required></label>
+              <label>Theme <input id="gen-theme" type="text" autocomplete="off"></label>
+              <label>Difficulty
+                <select id="gen-difficulty">
+                  <option value="">Any</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                </select>
+              </label>
+              <button type="submit" id="gen-submit" data-ai>Generate drafts</button>
+            </form>
+            <div class="table-wrap">
+              <table>
+                <caption>AI drafts waiting for review</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Code</th>
+                    <th scope="col">Line</th>
+                    <th scope="col">Language</th>
+                    <th scope="col">Difficulty</th>
+                    <th scope="col">Checks</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="draft-rows"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="view-chat" role="tabpanel" aria-labelledby="tab-chat" class="view" hidden></section>
+        </main>
+      </div>
+
+      <aside id="detail" class="detail" aria-label="Riddle details" hidden></aside>
+    </div>
+
+    <aside id="dock" class="dock" aria-label="Chat dock">
+      <button type="button" id="btn-dock" aria-expanded="false" aria-controls="dock-body">Chat</button>
+      <div id="dock-body" class="dock-body" hidden></div>
+    </aside>
+  </div>
+</body>
+</html>

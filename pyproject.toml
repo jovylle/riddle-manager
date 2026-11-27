@@ -1,0 +1,33 @@
+[project]
+name = "riddle-manager"
+version = "0.1.0"
+description = "Local manager for horror riddles (Tagalog and English): store, web UI, REST API, MCP server, CLI. Standard library only."
+requires-python = ">=3.11"
+dependencies = []  # stdlib only. Adding a dependency needs a decision record in docs/decisions/.
+
+[tool.mypy]
+python_version = "3.11"
+files = ["riddles", "scripts", "tests"]
+strict = true
+warn_unreachable = true
+disallow_any_explicit = false  # ratchet later; JSON helpers return dict[str, Any] on purpose
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "PGH", "PLW", "RUF"]
+ignore = [
+  "S101",  # assert is normal in tests
+  "S602",  # riddles/backend.py runs the owner's own model command from RIDDLES_AI_CMD, never request data
+  "S603", "S607",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"scripts/*" = ["S603", "S607", "S404"]
+# Every f-string in core.py interpolates constants or allow-listed column names, never caller input (ADR 0004).
+"riddles/core.py" = ["S608"]
+# remote.py only opens http URLs on loopback; the scheme and host are validated before any request (ADR 0005).
+"riddles/remote.py" = ["S310"]
