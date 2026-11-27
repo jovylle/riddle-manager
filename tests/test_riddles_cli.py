@@ -30,7 +30,9 @@ class CliTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"RIDDLES_HOME": str(self.home)})
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in ("RIDDLES_TOKEN", "RIDDLES_AI_CMD", "RIDDLES_AI_STRONG_CMD"):
+        for name in ("RIDDLES_TOKEN", "RIDDLES_AI_CMD", "RIDDLES_AI_STRONG_CMD", "RIDDLES_LLM_BASE",
+                     "RIDDLES_LLM_MODEL", "RIDDLES_LLM_STRONG_MODEL", "RIDDLES_LLM_KEY", "RIDDLES_LLM_KEY_FILE",
+                     "RIDDLES_LLM_HOSTS"):
             os.environ.pop(name, None)
 
     def run_cli(self, *argv: str, stdin: str = "", tty: bool = False) -> tuple[int, str, str]:

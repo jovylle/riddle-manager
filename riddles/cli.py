@@ -4,7 +4,8 @@ Gotchas:
 - Exit codes: 0 ok, 1 error (message on stderr), 2 usage or a missing or invalid token for `mcp`.
 - `show --reveal` prints the answer only on a terminal. Export commands write files, never stdout.
 - `serve` refuses any host that is not loopback. `api` and `mcp` are imported only when their command runs.
-- AI commands need RIDDLES_AI_CMD (cheap model) and optionally RIDDLES_AI_STRONG_CMD.
+- AI needs either RIDDLES_LLM_BASE + RIDDLES_LLM_MODEL (Anthropic Messages API, see make_ai) or the
+  command backend RIDDLES_AI_CMD (cheap model) with optional RIDDLES_AI_STRONG_CMD.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import getpass
 import ipaddress
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -23,7 +25,7 @@ from typing import Any
 
 from . import db, exporters, importers, remote, vault
 from .ai import EDIT_ACTIONS, Ai
-from .backend import cli_backend
+from .backend import cli_backend, messages_backend
 from .core import Core
 from .models import (
     STATUSES,
@@ -101,11 +103,59 @@ def _write_private(path: Path, text: str) -> None:
     os.chmod(path, 0o600)
 
 
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def _read_key_file(path: Path) -> str:
+    """The key from a file only the owner can read. A group- or world-readable file is refused."""
+    try:
+        with path.open("rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o177) != 0:
+                raise RiddleError(f"{path} must be a regular file with mode 600 or stricter (chmod 600 FILE)")
+            text = fh.read().decode("utf-8").strip()
+    except OSError as exc:
+        raise RiddleError(f"cannot read RIDDLES_LLM_KEY_FILE: {exc.strerror or 'unknown error'}") from None
+    except UnicodeDecodeError:
+        raise RiddleError("RIDDLES_LLM_KEY_FILE is not UTF-8 text") from None
+    if not text:
+        raise RiddleError("RIDDLES_LLM_KEY_FILE is empty")
+    return text
+
+
+def _llm_key() -> str:
+    key_file = _env("RIDDLES_LLM_KEY_FILE")
+    return _read_key_file(Path(key_file)) if key_file else _env("RIDDLES_LLM_KEY")
+
+
+def _http_ai(core: Core) -> Ai:
+    """AI through an Anthropic Messages API endpoint. Both tiers use it unless RIDDLES_LLM_STRONG_MODEL is set."""
+    base, model = _env("RIDDLES_LLM_BASE"), _env("RIDDLES_LLM_MODEL")
+    if not base or not model:
+        raise RiddleError("the model endpoint needs both RIDDLES_LLM_BASE and RIDDLES_LLM_MODEL")
+    key = _llm_key()
+    if not key:
+        raise RiddleError("the model endpoint needs a key: set RIDDLES_LLM_KEY_FILE (mode 600) or RIDDLES_LLM_KEY")
+    hosts = frozenset(part.strip().lower() for part in _env("RIDDLES_LLM_HOSTS").split(",") if part.strip())
+    if not hosts:
+        raise RiddleError("set RIDDLES_LLM_HOSTS to the host of RIDDLES_LLM_BASE (comma-separated)")
+    strong_model = _env("RIDDLES_LLM_STRONG_MODEL")
+    try:
+        cheap = messages_backend(base, model, key, hosts)
+        strong = messages_backend(base, strong_model, key, hosts) if strong_model else None
+    except ValueError as exc:
+        raise RiddleError(f"RIDDLES_LLM_BASE refused: {exc}") from None
+    return Ai(core, cheap, strong, model_name=model)
+
+
 def make_ai(core: Core) -> Ai | None:
-    cheap = os.environ.get("RIDDLES_AI_CMD", "").strip()
+    if _env("RIDDLES_LLM_BASE") or _env("RIDDLES_LLM_MODEL"):
+        return _http_ai(core)
+    cheap = _env("RIDDLES_AI_CMD")
     if not cheap:
         return None
-    strong = os.environ.get("RIDDLES_AI_STRONG_CMD", "").strip()
+    strong = _env("RIDDLES_AI_STRONG_CMD")
     return Ai(core, cli_backend(cheap), cli_backend(strong) if strong else None)
 
 
@@ -120,7 +170,7 @@ def make_chat(core: Core, ai: Ai | None) -> Any:
 def _require_ai(core: Core) -> Ai:
     ai = make_ai(core)
     if ai is None:
-        raise RiddleError("AI is not configured: set RIDDLES_AI_CMD")
+        raise RiddleError("AI is not configured: set RIDDLES_LLM_BASE and RIDDLES_LLM_MODEL, or RIDDLES_AI_CMD")
     return ai
 
 

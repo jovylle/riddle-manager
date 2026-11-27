@@ -35,15 +35,30 @@ The token is printed once. Only a hash is stored. Never give a video thread `ans
 
 ## AI
 
-Set a model command that reads a prompt on stdin and prints the reply (any command that reads the prompt on stdin and prints the reply). No API key lives in this repo.
+Two ways to reach a model. Neither puts a key in this repo.
+
+**A Claude-compatible endpoint** (Anthropic Messages API, `POST {base}/v1/messages`, standard library only). Point it at any compatible provider by config only:
+
+```
+export RIDDLES_LLM_BASE='https://llm.example.test/anthropic'   # base URL; a path prefix is allowed
+export RIDDLES_LLM_MODEL='<cheap model id>'
+export RIDDLES_LLM_STRONG_MODEL='<stronger model id>'         # optional; both tiers use RIDDLES_LLM_MODEL when unset
+export RIDDLES_LLM_KEY_FILE='<path to a mode 600 file holding the key>'   # preferred
+export RIDDLES_LLM_HOSTS='llm.example.test'                    # comma-separated hosts the base URL may use
+```
+
+`RIDDLES_LLM_KEY='<key>'` also works, but the key file is safer. The file must be mode 600 or stricter, or it is refused. Rules: https only (plain http only for 127.0.0.1, localhost, ::1); the base host must be in `RIDDLES_LLM_HOSTS`; no user name, query or fragment in the URL; redirects are refused; a reply is capped at 1 MiB; errors never show the key. If `RIDDLES_LLM_BASE` or `RIDDLES_LLM_MODEL` is set, the endpoint is used and the command settings below are ignored.
+
+**A local command** (used when the endpoint variables are not set). Any command that reads the prompt on stdin and prints the reply:
 
 ```
 export RIDDLES_AI_CMD='<cheap model command>'
 export RIDDLES_AI_STRONG_CMD='<stronger model command>'   # optional, used for Tagalog, generate, rate
-export RIDDLES_AI_DAILY_CAP=50                            # cost units per UTC day, default 50
 ```
 
-AI never changes a riddle by itself. `edit` and `rate` store a pending change that you accept or reject. `generate` creates drafts. Only `rate`, `guesses` and the cast draft send the answer to the model.
+Both: `export RIDDLES_AI_DAILY_CAP=50` sets the cost units per UTC day (default 50).
+
+AI never changes a riddle by itself. `edit` and `rate` store a pending change that you accept or reject. `generate` creates drafts. Only `rate`, `guesses` and the cast draft send the answer to the model. With `RIDDLES_LLM_BASE` set, those three calls send the answer to that provider.
 
 ## Encrypting the answers (vault)
 
