@@ -37,6 +37,8 @@ RIDDLES_TRUST_PROXY=1
 RIDDLES_LLM_BASE=...   RIDDLES_LLM_MODEL=...   RIDDLES_LLM_HOSTS=...   RIDDLES_LLM_KEY_FILE=/etc/riddle-manager/key
 ```
 
+With `RIDDLES_PUBLIC_HOSTS` set, `serve` makes no UI login token (create one with `riddles token create`), and `RIDDLES_AI_CMD` is refused unless `RIDDLES_AI_CMD_LOCAL=1` says the command is a local model, so a mistyped `RIDDLES_LLM_BASE` cannot fall back to a command that sees answers.
+
 `RIDDLES_TRUST_PROXY=1` is required behind the tunnel. Without it every request comes from loopback, so one client that fails five times would lock out everyone.
 
 ## Rules

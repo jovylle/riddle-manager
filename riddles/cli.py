@@ -149,12 +149,22 @@ def _http_ai(core: Core) -> Ai:
     return Ai(core, cheap, strong, model_name=model, remote=True)
 
 
+def _public_mode() -> bool:
+    """RIDDLES_PUBLIC_HOSTS is set: the server is published, so answers must never reach a model that is not local."""
+    return bool(_env("RIDDLES_PUBLIC_HOSTS"))
+
+
 def make_ai(core: Core) -> Ai | None:
     if _env("RIDDLES_LLM_BASE") or _env("RIDDLES_LLM_MODEL"):
         return _http_ai(core)
     cheap = _env("RIDDLES_AI_CMD")
     if not cheap:
         return None
+    if _public_mode() and _env("RIDDLES_AI_CMD_LOCAL") != "1":
+        # A command backend gets answers in some prompts. If RIDDLES_LLM_BASE is missing or mistyped this fallback
+        # would send them to whatever the command talks to, so a published server needs the owner's explicit word.
+        raise RiddleError("RIDDLES_PUBLIC_HOSTS is set, so RIDDLES_AI_CMD is refused unless RIDDLES_AI_CMD_LOCAL=1 "
+                          "says it runs a local model; check RIDDLES_LLM_BASE and RIDDLES_LLM_MODEL")
     strong = _env("RIDDLES_AI_STRONG_CMD")
     return Ai(core, cli_backend(cheap), cli_backend(strong) if strong else None)
 
@@ -506,7 +516,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     public_hosts = api.parse_public_hosts(_env("RIDDLES_PUBLIC_HOSTS"))
     trust_proxy = _env("RIDDLES_TRUST_PROXY") == "1"
     tokens = _tokens()
-    token = tokens.issue_ephemeral("ui-admin")
+    # The UI login token has every scope, answers:read included. It exists only for a local session: when the
+    # server is published no such token is issued, so no client through the tunnel can ever hold one.
+    token = None if _public_mode() else tokens.issue_ephemeral("ui-admin")
     shown = {"localhost": "127.0.0.1", "::1": "[::1]"}.get(args.host, args.host)
     with _database() as core:
         ai = make_ai(core)
@@ -516,7 +528,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         def mcp_http(body: bytes, who: Principal) -> tuple[int, bytes]:
             return mcp.handle_http(body, who, core, ai)
 
-        print(f"http://{shown}:{args.port}/#token={token}", flush=True)
+        if token is None:
+            print(f"http://{shown}:{args.port}/ (public mode: no UI login token; make one with `riddles token create`)",
+                  flush=True)
+        else:
+            print(f"http://{shown}:{args.port}/#token={token}", flush=True)
         api.serve(core, tokens, ai, chat, args.host, args.port, DEFAULT_VIDEOS, DEFAULT_CAST, mcp_handler=mcp_http,
                   public_hosts=public_hosts, trust_proxy=trust_proxy)
     return 0

@@ -13,15 +13,24 @@ Gotchas:
   Without the hook /mcp is 404. The Origin header must be same-origin, loopback or a public host, or the request is 403.
 - Limits (constants below): per token principal, a general limit and a stricter leak-check limit (429 with
   Retry-After); per client address, a lockout after repeated failed token checks, on every route.
-  The client address is the TCP peer unless RIDDLES_TRUST_PROXY=1 (CF-Connecting-IP, behind the tunnel).
+  The client address is the TCP peer unless RIDDLES_TRUST_PROXY=1 and the peer is loopback (the tunnel runs on this
+  host): then it is CF-Connecting-IP. From any other peer that header is ignored.
+- Token and limit checks run before the body is read. Every request has an overall deadline (REQUEST_DEADLINE)
+  from the first read to the end of the body, and at most MAX_CONNECTIONS connections are served at once (extra
+  ones get an immediate 503).
+- The in-memory UI token that `riddles serve` prints is refused when the request carries CF-Access-Client-Id or
+  CF-Connecting-IP or a Host that is not loopback (`_edge_request`), so it cannot work through the tunnel.
 - GET /healthz is open and returns {"status": "ok"} only.
 """
 from __future__ import annotations
 
+import io
 import ipaddress
 import json
 import logging
 import re
+import socket
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -62,7 +71,7 @@ UI_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
 }
-HTML_CSP = "default-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+HTML_CSP = "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 PUBLIC_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
@@ -82,6 +91,11 @@ AUTH_FAILURE_LIMIT = 5  # failed token checks per client address...
 AUTH_FAILURE_WINDOW = 300.0
 LOCKOUT_SECONDS = 300.0  # ...lock that address out on every route for this long
 READ_TIMEOUT = 15  # seconds per socket read (slowloris)
+REQUEST_DEADLINE = 30.0  # seconds from the first read to the end of the body, however slowly the client sends
+MAX_CONNECTIONS = 64  # connections served at once; more get an immediate 503
+BUSY_BODY = b'{"error":{"code":"busy","message":"too many connections; retry"}}'
+BUSY_REPLY = (b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: "
+              + str(len(BUSY_BODY)).encode("ascii") + b"\r\nConnection: close\r\n\r\n" + BUSY_BODY)
 LEAK_TOOL = "check_text_for_leaks"
 
 _LOG = logging.getLogger("riddles.api")
@@ -131,6 +145,7 @@ class App:
     mcp_handler: McpHandler | None = None
     public_hosts: frozenset[str] = frozenset()
     trust_proxy: bool = False
+    request_deadline: float = REQUEST_DEADLINE
 
 
 @dataclass(frozen=True)
@@ -195,6 +210,8 @@ class Call:
 
 
 Handler = Callable[[Call], Reply]
+# Checks that need only the headers. Run first, before authentication and before the body is read.
+Precheck = Callable[[Mapping[str, str], App], None]
 
 
 @dataclass(frozen=True)
@@ -206,6 +223,7 @@ class Route:
     auth: bool
     body: bool
     leak: bool  # counts against the stricter leak-check limit
+    precheck: Precheck | None = None
 
 
 # ---- replies and errors -----------------------------------------------------------------------
@@ -632,9 +650,26 @@ def h_ui(call: Call) -> Reply:
 
 # ---- handlers: MCP over HTTP ------------------------------------------------------------------
 
+def _host_name(host: str) -> str:
+    """The name part of a Host header value: lower-case, without the port."""
+    host = host.strip().lower()
+    if host.startswith("["):
+        return host[: host.find("]") + 1] if "]" in host else ""
+    return host.split(":", 1)[0] if host.count(":") == 1 else host
+
+
+def _edge_request(headers: Mapping[str, str]) -> bool:
+    """True when the request did not come straight to the loopback listener: it carries an edge header or its Host
+    is not a loopback name. The in-memory UI token is refused for such a request."""
+    if "cf-access-client-id" in headers or "cf-connecting-ip" in headers:
+        return True
+    return _host_name(headers.get("host") or "") not in ALLOWED_HOSTS
+
+
 def _authenticate(headers: Mapping[str, str], app: App, client: str) -> Principal:
     scheme, _, token = (headers.get("authorization") or "").partition(" ")
-    principal = app.tokens.verify(token.strip()) if scheme.lower() == "bearer" else None
+    principal = (app.tokens.verify(token.strip(), allow_ephemeral=not _edge_request(headers))
+                 if scheme.lower() == "bearer" else None)
     if principal is None:
         _record_failure(app.throttles, client)
         raise ApiError(401, "unauthorized", "missing or invalid token")
@@ -664,7 +699,13 @@ def _admit(app: App, who: Principal, *, leak: bool) -> None:
     throttles = app.throttles
     if not throttles.general.allow(who.name):
         raise _limited(throttles.general.retry_after(who.name), "too many requests; slow down")
-    if leak and not throttles.leak.allow(who.name):
+    if leak:
+        _admit_leak(app, who)
+
+
+def _admit_leak(app: App, who: Principal) -> None:
+    throttles = app.throttles
+    if not throttles.leak.allow(who.name):
         raise _limited(throttles.leak.retry_after(who.name), "too many leak checks; slow down")
 
 
@@ -701,16 +742,24 @@ def _media_type(headers: Mapping[str, str]) -> str:
     return (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
 
 
+def _mcp_precheck(headers: Mapping[str, str], app: App) -> None:
+    if app.mcp_handler is None:
+        raise ApiError(404, "not_found", "no such route")
+    if not _origin_ok(headers, app.public_hosts):
+        raise ApiError(403, "forbidden", "origin not allowed")
+    if _media_type(headers) != "application/json":
+        raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
+
+
 def h_mcp(call: Call) -> Reply:
+    """Already authenticated and counted against the general limit, before the body was read. Only which tool the
+    body calls is left: a leak check also counts against the stricter limit."""
     hook = call.app.mcp_handler
     if hook is None:
         raise ApiError(404, "not_found", "no such route")
-    if not _origin_ok(call.headers, call.app.public_hosts):
-        raise ApiError(403, "forbidden", "origin not allowed")
-    if _media_type(call.headers) != "application/json":
-        raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
-    who = _authenticate(call.headers, call.app, call.client)
-    _admit(call.app, who, leak=_mcp_tool(call.raw) == LEAK_TOOL)
+    who = call.who
+    if _mcp_tool(call.raw) == LEAK_TOOL:
+        _admit_leak(call.app, who)
     status, body = hook(call.raw, who)
     return Reply(status, body)
 
@@ -723,10 +772,10 @@ def h_mcp_refused(call: Call) -> Reply:
 # ---- routing ----------------------------------------------------------------------------------
 
 def _route(method: str, template: str, handler: Handler, *, auth: bool = True, body: bool = False,
-           leak: bool = False) -> Route:
+           leak: bool = False, precheck: Precheck | None = None) -> Route:
     parts = re.split(r"\{(\w+)\}", template)
     regex = "".join(f"(?P<{p}>[^/]+)" if i % 2 else re.escape(p) for i, p in enumerate(parts))
-    return Route(method, template, handler, re.compile(f"^{regex}$"), auth, body, leak)
+    return Route(method, template, handler, re.compile(f"^{regex}$"), auth, body, leak, precheck)
 
 
 ROUTES: tuple[Route, ...] = (
@@ -773,7 +822,7 @@ ROUTES: tuple[Route, ...] = (
     _route("GET", API + "/export/answers-md", h_export_answers),
     _route("GET", API + "/export/cast-json", h_export_cast),
     _route("POST", API + "/backup", h_backup),
-    _route("POST", MCP_PATH, h_mcp, auth=False, body=True),
+    _route("POST", MCP_PATH, h_mcp, body=True, precheck=_mcp_precheck),
     _route("GET", MCP_PATH, h_mcp_refused, auth=False),
     _route("DELETE", MCP_PATH, h_mcp_refused, auth=False),
 )
@@ -794,11 +843,42 @@ def _match(method: str, path: str) -> tuple[Route, dict[str, str]]:
     raise ApiError(404, "not_found", "no such route")
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Reads the socket, but never past `deadline` (a time.monotonic value). Each recv waits at most READ_TIMEOUT
+    and at most what is left, so a client that sends a byte at a time cannot hold the connection past the deadline."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self.deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("request deadline passed")
+        self._sock.settimeout(min(float(READ_TIMEOUT), left))
+        return self._sock.recv_into(buffer)
+
+
 class _Handler(BaseHTTPRequestHandler):
     app: App
     server_version = "riddles"
     sys_version = ""
     timeout = READ_TIMEOUT  # socket timeout: a client that stops sending is dropped after this many seconds
+    _reader: _DeadlineReader
+
+    def setup(self) -> None:
+        super().setup()
+        self._reader = _DeadlineReader(self.connection, time.monotonic() + self.app.request_deadline)
+        self.rfile.close()
+        self.rfile = io.BufferedReader(self._reader)
+
+    def handle_one_request(self) -> None:
+        self._reader.deadline = time.monotonic() + self.app.request_deadline
+        super().handle_one_request()
 
     def log_message(self, format: str, *args: Any) -> None:
         """Request logging is done in _send, with method, route template and status only."""
@@ -843,16 +923,21 @@ class _Handler(BaseHTTPRequestHandler):
             split = urlsplit(self.path)
             route, params = _match(method, unquote(split.path))
             template = route.template
-            raw = self._read_body(route.body)
             headers = {name.lower(): value for name, value in self.headers.items()}
             principal = None
+            # Everything that needs only the headers happens before the body is read, so a caller that is not
+            # allowed in (or is over a limit) cannot make this thread wait for a body.
+            if route.precheck is not None:
+                route.precheck(headers, self.app)
             if route.auth:
                 principal = _authenticate(headers, self.app, client)
                 _admit(self.app, principal, leak=route.leak)
+            raw = self._read_body(route.body)
             call = Call(self.app, principal, params, parse_qs(split.query, keep_blank_values=True), raw, headers,
                         client)
             return route.handler(call), template
         except ApiError as exc:
+            self.close_connection = True  # a refusal may come before the body is read: never parse it as a request
             return replace(_error_reply(exc.status, exc.code, exc.message), headers=exc.headers), template
         except RiddleError as exc:
             return _error_reply(exc.code, _snake(type(exc).__name__), str(exc)), template
@@ -861,22 +946,12 @@ class _Handler(BaseHTTPRequestHandler):
             return _error_reply(500, "internal", "internal error"), template
 
     def _allowed_host(self) -> bool:
-        host = (self.headers.get("Host") or "").strip().lower()
-        if host.startswith("["):
-            name = host[: host.find("]") + 1] if "]" in host else ""
-        else:
-            name = host.split(":", 1)[0] if host.count(":") == 1 else host
+        name = _host_name(self.headers.get("Host") or "")
         return name in ALLOWED_HOSTS or name in self.app.public_hosts
 
     def _client_address(self) -> str:
-        """The TCP peer. Behind the tunnel (RIDDLES_TRUST_PROXY=1) the CF-Connecting-IP value, if it is an IP."""
-        peer = str(self.client_address[0])
-        if not self.app.trust_proxy:
-            return peer
-        try:
-            return str(ipaddress.ip_address((self.headers.get("CF-Connecting-IP") or "").strip()))
-        except ValueError:
-            return peer
+        return _trusted_client(str(self.client_address[0]), self.headers.get("CF-Connecting-IP") or "",
+                               self.app.trust_proxy)
 
     def _read_body(self, needed: bool) -> bytes:
         if self.headers.get("Transfer-Encoding"):
@@ -894,12 +969,17 @@ class _Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             self.close_connection = True
             raise ApiError(413, "payload_too_large", "body is over 1 MB")
-        return self.rfile.read(length) if length else b""
+        try:
+            return self.rfile.read(length) if length else b""
+        except TimeoutError:
+            self.close_connection = True
+            raise ApiError(408, "request_timeout", "the request body took too long") from None
 
     def _send(self, reply: Reply, method: str, template: str) -> None:
         # Health probes are frequent and carry nothing, so they log at debug only.
         _LOG.log(logging.DEBUG if template == HEALTH_PATH else logging.INFO, "%s %s %s", method, template, reply.status)
         try:
+            self.connection.settimeout(READ_TIMEOUT)  # the reader may have left a short one
             self.send_response(reply.status)
             self.send_header("Content-Type", reply.content_type)
             self.send_header("Content-Length", str(len(reply.body)))
@@ -912,6 +992,50 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(reply.body)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
+
+def _trusted_client(peer: str, forwarded: str, trust_proxy: bool) -> str:
+    """The address the limits key on: the TCP peer. With RIDDLES_TRUST_PROXY=1 and a loopback peer (the tunnel runs
+    on this host) it is the CF-Connecting-IP value instead, if that is an IP. From any other peer the header is
+    ignored, because anyone who can reach the port could send it."""
+    if not trust_proxy:
+        return peer
+    try:
+        if not ipaddress.ip_address(peer.split("%", 1)[0]).is_loopback:
+            return peer
+        return str(ipaddress.ip_address(forwarded.strip()))
+    except ValueError:
+        return peer
+
+
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a cap on connections served at once. A connection over the cap gets a 503 and is
+    closed at once, so a flood of idle connections cannot use up every thread."""
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], max_connections: int) -> None:
+        self._slots = threading.BoundedSemaphore(max_connections)
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(BUSY_REPLY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def _bind(app: App) -> type[_Handler]:
@@ -934,7 +1058,8 @@ def make_server(core: Core, tokens: TokenStore, ai: Ai | None = None, chat: Chat
                 host: str = "127.0.0.1", port: int = 0, videos_dir: Path | None = None,
                 cast_dir: Path | None = None, mcp_handler: McpHandler | None = None,
                 public_hosts: frozenset[str] = frozenset(), trust_proxy: bool = False,
-                clock: Callable[[], float] = time.monotonic) -> ThreadingHTTPServer:
+                clock: Callable[[], float] = time.monotonic, request_deadline: float = REQUEST_DEADLINE,
+                max_connections: int = MAX_CONNECTIONS) -> ThreadingHTTPServer:
     throttles = Throttles(
         general=RateLimiter(RATE_LIMIT, RATE_WINDOW, clock),
         leak=RateLimiter(LEAK_RATE_LIMIT, LEAK_RATE_WINDOW, clock),
@@ -942,8 +1067,8 @@ def make_server(core: Core, tokens: TokenStore, ai: Ai | None = None, chat: Chat
         lockouts=RateLimiter(1, LOCKOUT_SECONDS, clock),
     )
     app = App(core, tokens, ai, chat, videos_dir or DEFAULT_VIDEOS, cast_dir or DEFAULT_CAST, throttles,
-              mcp_handler, public_hosts, trust_proxy)
-    return ThreadingHTTPServer((host, port), _bind(app))
+              mcp_handler, public_hosts, trust_proxy, request_deadline)
+    return _Server((host, port), _bind(app), max_connections)
 
 
 def serve(core: Core, tokens: TokenStore, ai: Ai | None, chat: Chat | None, host: str, port: int,

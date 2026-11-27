@@ -148,6 +148,10 @@ MIGRATIONS: list[str] = [
     ALTER TABLE leak_check_new RENAME TO leak_check;
     CREATE INDEX idx_leak_check_who ON leak_check(checked_by, created_at)
     """,
+    # ai_run records which principal (token name) caused each call, for the per-token daily cap. Old rows go to 'admin'.
+    """
+    ALTER TABLE ai_run ADD COLUMN principal TEXT NOT NULL DEFAULT 'admin'
+    """,
 ]
 
 

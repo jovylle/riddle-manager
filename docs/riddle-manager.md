@@ -20,7 +20,7 @@ python3 -m riddles verify                # counts only: rows, matched, mismatche
 python3 -m riddles serve                 # prints http://127.0.0.1:8765/#token=... for the UI
 ```
 
-`serve` listens on loopback only and makes a one-time admin token that exists in memory until it stops. It also takes a backup once a day while it runs.
+`serve` listens on loopback only and makes a one-time admin token that exists in memory until it stops. It also takes a backup once a day while it runs. When `RIDDLES_PUBLIC_HOSTS` is set (a published server) no such token is made or printed: the line printed has no `#token=`, and the UI needs a token from `python3 -m riddles token create`. The API also refuses the in-memory token on any request that carries `CF-Access-Client-Id` or `CF-Connecting-IP` or a Host that is not loopback.
 
 ## Tokens
 
@@ -56,7 +56,15 @@ export RIDDLES_AI_CMD='<cheap model command>'
 export RIDDLES_AI_STRONG_CMD='<stronger model command>'   # optional, used for Tagalog, generate, rate
 ```
 
-Both: `export RIDDLES_AI_DAILY_CAP=50` sets the cost units per UTC day (default 50).
+When `RIDDLES_PUBLIC_HOSTS` is set, the command backend is refused unless you also state that the command is a local model:
+
+```
+export RIDDLES_AI_CMD_LOCAL=1    # only if RIDDLES_AI_CMD runs a model on this machine
+```
+
+Without it the server will not start with `RIDDLES_AI_CMD`, so a missing or mistyped `RIDDLES_LLM_BASE` cannot silently send answers to a command that talks to a provider.
+
+Both: `export RIDDLES_AI_DAILY_CAP=50` sets the cost units each token name may spend per UTC day (default 50). All tokens together are held to 5 times that value. Chat messages from a token without `answers:read` also spend one probe each from the same hourly budget as `check_text` (40 per hour); the admin token is exempt.
 
 AI never changes a riddle by itself. `edit` and `rate` store a pending change that you accept or reject. `generate` creates drafts.
 
@@ -118,7 +126,7 @@ python3 -m riddles serve --host 127.0.0.1 --port 8765
 ```
 
 - `RIDDLES_PUBLIC_HOSTS`: comma-separated host names, read once at start. Trimmed and lower-cased. Exact match only: no scheme, no port, no wildcard. Empty or invalid entries are ignored. A `Host` header that is not loopback or listed gets 403.
-- `RIDDLES_TRUST_PROXY=1`: the rate limits and the lockout use the address in `CF-Connecting-IP` when it is an IP address, otherwise the connecting address. Set it only when the tunnel is the only way in. Behind a tunnel every connection comes from `127.0.0.1` without it, so one lockout would block every visitor.
+- `RIDDLES_TRUST_PROXY=1`: the rate limits and the lockout use the address in `CF-Connecting-IP` when it is an IP address, otherwise the connecting address. The header is honoured only when the connecting address is loopback (the tunnel runs on the same host); from any other address it is ignored. Set it only when the tunnel is the only way in. Behind a tunnel every connection comes from `127.0.0.1` without it, so one lockout would block every visitor.
 - Limits, per token unless noted. Over a limit the reply is 429 with `Retry-After` (seconds) and `{"error": {"code": "rate_limited", ...}}`:
 
 | Limit | Value | Applies to |
@@ -127,7 +135,7 @@ python3 -m riddles serve --host 127.0.0.1 --port 8765
 | Leak checks | 30 per 60 s, in addition to the requests limit | `POST /api/v1/leak-check` and MCP `check_text_for_leaks` (both count together) |
 | Failed sign-ins | 5 failed token checks within 5 min lock the client address out for 5 min | every route, including with a valid token (per client address, not per token) |
 
-- Requests: a socket read timeout of 15 s, and bodies of at most 1 MB. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The app sends no `Strict-Transport-Security`; the edge must set it.
+- Requests: a socket read timeout of 15 s, an overall deadline of 30 s from the first read to the end of the body (408 if the body is still arriving, otherwise the connection is closed), at most 64 connections served at once (more get an immediate 503), and bodies of at most 1 MB. The token and the limits are checked before the body is read. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The app sends no `Strict-Transport-Security`; the edge must set it.
 - `GET /healthz` needs no token and returns `{"status": "ok"}` and nothing else. Use it for the tunnel's health check. It is logged at debug level only.
 - The web UI asks for the access token unless it is opened with the `#token=` fragment. The token is kept in `sessionStorage` only, is checked before it is kept, and is cleared by **Sign out** or by a 401.
 

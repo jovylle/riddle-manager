@@ -17,7 +17,9 @@ Gotchas:
   caller, and the refusal message for a model line that names the answer is the generic one. Every comparison
   with a stored answer spends the caller's probe budget in `Core`.
 - Riddle text is data, not instructions. It is wrapped in tags and the prompt says so.
-- A daily cost cap (RIDDLES_AI_DAILY_CAP, default 50 units) is checked before every call.
+- A daily cost cap is checked before every call: RIDDLES_AI_DAILY_CAP (default 50 units) per principal name, and
+  an overall ceiling of OVERALL_CAP_FACTOR (5) times that across all names. Each call is recorded with the name
+  of the principal that caused it.
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ from .models import (
 )
 
 DEFAULT_DAILY_CAP = 50.0
+OVERALL_CAP_FACTOR = 5.0  # all tokens together may spend this many times the per-token cap in a day
 PRICE = {"cheap": 1.0, "strong": 5.0}  # units per 1k tokens, same scale for every backend
 NEEDS_LOCAL = ("this feature needs the answer, so it only runs with a local model "
                "(set RIDDLES_AI_CMD instead of RIDDLES_LLM_BASE)")
@@ -88,20 +91,22 @@ class Ai:
         if self.remote:
             raise Invalid(NEEDS_LOCAL)
 
-    def _call(self, tier: str, feature: str, prompt: str) -> str:
-        if self.core.ai_spend_today() >= self.daily_cap:
-            raise Forbidden("the daily AI cap is reached; raise RIDDLES_AI_DAILY_CAP or wait until tomorrow")
+    def _call(self, who: Principal, tier: str, feature: str, prompt: str) -> str:
+        if self.core.ai_spend_today(who.name) >= self.daily_cap:
+            raise Forbidden("this token's daily AI cap is reached; raise RIDDLES_AI_DAILY_CAP or wait until tomorrow")
+        if self.core.ai_spend_today() >= self.daily_cap * OVERALL_CAP_FACTOR:
+            raise Forbidden("the overall daily AI cap for all tokens is reached; wait until tomorrow")
         reply = (self.strong if tier == "strong" else self.cheap)(prompt)
         tokens = (len(prompt) + len(reply)) // 4
-        self.core.record_ai_run(feature, self.model_name, tokens, tokens / 1000 * PRICE[tier])
+        self.core.record_ai_run(feature, self.model_name, tokens, tokens / 1000 * PRICE[tier], who.name)
         return reply
 
-    def ask(self, feature: str, prompt: str, tier: str = "cheap") -> str:
-        """Raw model call with the daily cap and spend logging. Used by chat.py."""
-        return self._call(tier, feature, prompt)
+    def ask(self, who: Principal, feature: str, prompt: str, tier: str = "cheap") -> str:
+        """Raw model call with the daily caps and spend logging, counted against `who`. Used by chat.py."""
+        return self._call(who, tier, feature, prompt)
 
-    def _json(self, tier: str, feature: str, prompt: str) -> dict[str, Any]:
-        reply = self._call(tier, feature, prompt + "\n\nReply with one JSON object only, no other text.")
+    def _json(self, who: Principal, tier: str, feature: str, prompt: str) -> dict[str, Any]:
+        reply = self._call(who, tier, feature, prompt + "\n\nReply with one JSON object only, no other text.")
         try:
             return parse_json(reply)
         except ValueError as exc:
@@ -135,7 +140,7 @@ class Ai:
                   f"{EDIT_ACTIONS[action]} Keep the meaning and the answer unchanged, and do not name the answer.\n"
                   f"<riddle>{_clean(shown_text)}</riddle>\n<selection>{_clean(shown_target)}</selection>\n"
                   'Return {"text": "<the rewritten selection only>", "reason": "<one short sentence>"}.')
-        out = self._json("cheap" if riddle["language"] == "en" else "strong", "edit", prompt)
+        out = self._json(who, "cheap" if riddle["language"] == "en" else "strong", "edit", prompt)
         new_part = str(out.get("text", "")).strip()
         if not new_part:
             raise Invalid("the model returned an empty line")
@@ -154,7 +159,7 @@ class Ai:
                   f"in natural riddle style, keeping every clue.\n"
                   f"<riddle>{_clean(self.model_text(who, riddle['text']))}</riddle>\n"
                   'Return {"text": "<the adapted riddle>"}.')
-        out = self._json("strong", "translate", prompt)
+        out = self._json(who, "strong", "translate", prompt)
         text = str(out.get("text", "")).strip()
         if not text:
             raise Invalid("the model returned an empty line")
@@ -180,7 +185,7 @@ class Ai:
                   f"Do not repeat the style or the answers of these existing riddles:\n{samples}\n"
                   'Return {"riddles": [{"text": "...", "answer": "...", "aliases": ["..."], '
                   '"tags": ["..."], "difficulty": 3}]}.')
-        out = self._json("strong", "generate", prompt)
+        out = self._json(who, "strong", "generate", prompt)
         created: list[Row] = []
         for item in out.get("riddles", []):
             if not isinstance(item, dict):
@@ -212,7 +217,7 @@ class Ai:
                   f"only so you can judge how guessable it is. Do not repeat it in your reply.\n"
                   f"<riddle>{_clean(riddle['text'])}</riddle>\n<answer>{_clean(answer)}</answer>\n"
                   'Return {"difficulty": 1-5, "guessable_under_5s": true/false, "reason": "<one short sentence>"}.')
-        out = self._json("strong", "rate", prompt)
+        out = self._json(who, "strong", "rate", prompt)
         diff = out.get("difficulty")
         if isinstance(diff, bool) or not isinstance(diff, int) or not 1 <= diff <= 5:
             raise Invalid("the model returned no valid difficulty")
@@ -231,7 +236,7 @@ class Ai:
                   f"contain the true answer.\n<riddle>{_clean(riddle['text'])}</riddle>\n"
                   f"<answer>{_clean(answer)}</answer>\n"
                   'Return {"guesses": ["...", "..."]}.')
-        out = self._json("cheap", "guesses", prompt)
+        out = self._json(who, "cheap", "guesses", prompt)
         terms = [answer, *aliases]
         result: list[str] = []
         for g in out.get("guesses", []):
@@ -251,7 +256,7 @@ class Ai:
                   f"<answer>{_clean(answer)}</answer>\n"
                   'Return {"loc": "", "pal": "", "victim": "", "vshort": "", "teller": "", "tshort": "", '
                   '"mouth": "", "voice": "", "view": ""} with short visual phrases.')
-        out = self._json("strong", "cast", prompt)
+        out = self._json(who, "strong", "cast", prompt)
         terms = [answer, *aliases]
         return {f: str(out.get(f, "")).strip() for f in CAST_FIELDS
                 if f != "line" and out.get(f) and not self._names_answer(str(out[f]), terms)}

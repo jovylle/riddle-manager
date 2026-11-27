@@ -167,8 +167,8 @@ class MakeAiTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             ai = make_ai(self.core)
         assert ai is not None
-        self.assertEqual(ai.ask("test", "first"), "ok")
-        self.assertEqual(ai.ask("test", "second", tier="strong"), "ok")
+        self.assertEqual(ai.ask(admin(), "test", "first"), "ok")
+        self.assertEqual(ai.ask(admin(), "test", "second", tier="strong"), "ok")
         self.assertEqual([json.loads(s.body)["model"] for s in self.fake.seen], ["model-cheap", "model-strong"])
         self.assertEqual(ai.model_name, "model-cheap")
         self.assertTrue(ai.remote)
@@ -177,14 +177,14 @@ class MakeAiTests(unittest.TestCase):
         with mock.patch.dict(os.environ, llm_env(self.fake.url("/anthropic")), clear=True):
             ai = make_ai(self.core)
         assert ai is not None
-        ai.ask("test", "only", tier="strong")
+        ai.ask(admin(), "test", "only", tier="strong")
         self.assertEqual(json.loads(self.fake.seen[0].body)["model"], "model-cheap")
 
     def test_without_llm_env_the_command_backend_is_used(self) -> None:
         with mock.patch.dict(os.environ, {"RIDDLES_AI_CMD": "cat"}, clear=True):
             ai = make_ai(self.core)
         assert ai is not None
-        self.assertEqual(ai.ask("test", "ping"), "ping")
+        self.assertEqual(ai.ask(admin(), "test", "ping"), "ping")
         self.assertEqual(self.fake.seen, [])
         self.assertFalse(ai.remote)
 
@@ -225,7 +225,7 @@ class MakeAiTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             ai = make_ai(self.core)
         assert ai is not None
-        ai.ask("test", "ping")
+        ai.ask(admin(), "test", "ping")
         self.assertEqual(self.fake.seen[0].headers["x-api-key"], FAKE_KEY)
 
 

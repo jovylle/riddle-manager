@@ -4,7 +4,8 @@ Gotchas:
 - Only a SHA-256 hash is stored, in `tokens.json` (owner-only) next to the database. The token itself
   is shown once, at creation. A lost token is replaced, never recovered.
 - A video thread gets `VIDEO_THREAD_SCOPES` (read and episodes:write). Never give it `answers:read`.
-- `issue_ephemeral` makes a token that lives in memory only. `riddles serve` uses it for the UI login.
+- `issue_ephemeral` makes a token that lives in memory only. `riddles serve` uses it for the UI login, in local
+  mode only (never with RIDDLES_PUBLIC_HOSTS set), and the API refuses it on requests that came through the edge.
 - `RateLimiter` is a sliding window per key, in memory only. It holds keys (token names, addresses), never tokens.
 """
 from __future__ import annotations
@@ -119,13 +120,16 @@ class TokenStore:
         self._save(items)
         return token, entry_id
 
-    def verify(self, token: str) -> Principal | None:
+    def verify(self, token: str, *, allow_ephemeral: bool = True) -> Principal | None:
+        """The principal for a token, or None. `allow_ephemeral=False` ignores in-memory tokens (the UI login),
+        so a request that did not come straight to the local listener cannot use one."""
         if not token:
             return None
         wanted = _hash(token)
-        for known, principal in self._ephemeral.items():
-            if hmac.compare_digest(known, wanted):
-                return principal
+        if allow_ephemeral:
+            for known, principal in self._ephemeral.items():
+                if hmac.compare_digest(known, wanted):
+                    return principal
         for item in self._load():
             if not item.get("revoked") and hmac.compare_digest(str(item.get("hash", "")), wanted):
                 return with_scopes(str(item["name"]), tuple(str(s) for s in item["scopes"]))

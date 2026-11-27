@@ -10,6 +10,9 @@ Gotchas:
 - The result of `propose_edit` is one fixed string whether or not the text named an answer, and the session
   title is redacted before it is cut to 40 characters.
 - A session belongs to the principal that opened it (see `Core.sessions`).
+- Each message from a caller without answers:read spends one probe from the shared hourly budget
+  (`Core.spend_chat_budget`) before it is redacted or sent, because the model's reply can show whether a typed
+  word was hidden.
 """
 from __future__ import annotations
 
@@ -46,6 +49,9 @@ class Chat:
         who.require(SCOPE_AI)
         if not message.strip():
             raise Invalid("message is empty")
+        # Before anything is redacted or sent: a model's reply can show whether a typed word was hidden, so each
+        # message from a caller without answers:read costs one probe. The owner's admin token is exempt.
+        self.core.spend_chat_budget(who)
         if session_id is None:
             # Redact the whole message before cutting it to 40 characters, so a cut cannot leave part of an answer.
             title = self.core.redact_for_model(who, message.strip())[:40]
@@ -56,7 +62,7 @@ class Chat:
         transcript = self._context(who, riddle_id, history, message)
         reply = ""
         for _ in range(MAX_STEPS + 1):
-            raw = self.ai.ask("chat", transcript, tier="strong")
+            raw = self.ai.ask(who, "chat", transcript, tier="strong")
             try:
                 step = parse_json(raw)
             except ValueError:

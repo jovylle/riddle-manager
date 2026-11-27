@@ -63,7 +63,8 @@ class HardeningCase(unittest.TestCase):
         self.env.start()
         self.core = Core(connect(":memory:"))
         self.tokens = TokenStore(self.root / "tokens.json")
-        self.boss = self.tokens.issue_ephemeral("boss", ALL_SCOPES)
+        # A stored token, not an in-memory one: the in-memory UI token is refused on edge requests (see EphemeralTokenTests).
+        self.boss = self.tokens.create("boss", ALL_SCOPES)[0]
         self.thread_token, _ = self.tokens.create("video-thread", VIDEO_THREAD_SCOPES)
         self.rid = int(self.core.create_riddle(
             admin(), language="en", text=LINE, answer=ANSWER, tags=["dark"], status="approved", strict=False)["id"])

@@ -475,14 +475,23 @@ class Core:
                 self.conn.execute(f"UPDATE episode SET {cols} WHERE riddle_id = ? AND number = ?",
                                   (*fields.values(), rid, str(number)))
             row = self._one("SELECT * FROM episode WHERE riddle_id = ? AND number = ?", (rid, str(number)))
-        return dict(row) if row else {}
+        return self._present_episode(who, row) if row else {}
 
     def episodes(self, who: Principal, ref: Ref | None = None) -> list[Row]:
         who.require(SCOPE_READ)
         if ref is None:
-            return [dict(r) for r in self._all("SELECT * FROM episode ORDER BY id")]
+            return [self._present_episode(who, r) for r in self._all("SELECT * FROM episode ORDER BY id")]
         rid = int(self._row(ref)["id"])
-        return [dict(r) for r in self._all("SELECT * FROM episode WHERE riddle_id = ? ORDER BY id", (rid,))]
+        return [self._present_episode(who, r)
+                for r in self._all("SELECT * FROM episode WHERE riddle_id = ? ORDER BY id", (rid,))]
+
+    def _present_episode(self, who: Principal, row: sqlite3.Row) -> Row:
+        """An episode row. The slug and the two paths come from folder names, so a caller without answers:read gets
+        them redacted like riddle text."""
+        out = dict(row)
+        for field in ("project_slug", "folder_path", "final_path"):
+            out[field] = self._hide(who, int(row["riddle_id"]), str(row[field]))
+        return out
 
     def mark_posted(self, who: Principal, ref: Ref, number: str, platforms: str, posted_at: str | None = None) -> Row:
         """Record where and when an episode was posted, and move the riddle to `used`. Never posts anything."""
@@ -745,15 +754,28 @@ class Core:
         who.require(SCOPE_AI)
         return self._redact_everywhere(text)
 
-    def record_ai_run(self, feature: str, model: str, tokens: int = 0, cost: float = 0.0) -> None:
+    def record_ai_run(self, feature: str, model: str, tokens: int = 0, cost: float = 0.0,
+                      principal: str = "admin") -> None:
+        """Log one model call against the principal (token name) that caused it."""
         with self._tx():
-            self.conn.execute("INSERT INTO ai_run (feature, model, tokens, cost, created_at) VALUES (?,?,?,?,?)",
-                              (feature, model, tokens, cost, _now()))
+            self.conn.execute("INSERT INTO ai_run (feature, model, tokens, cost, created_at, principal)"
+                              " VALUES (?,?,?,?,?,?)", (feature, model, tokens, cost, _now(), principal))
 
-    def ai_spend_today(self) -> float:
+    def ai_spend_today(self, principal: str | None = None) -> float:
+        """Cost units spent since 00:00 UTC, by one principal name or (None) by everyone."""
         day = datetime.now(UTC).date().isoformat()
-        row = self._one("SELECT COALESCE(SUM(cost), 0) AS c FROM ai_run WHERE created_at >= ?", (day,))
+        if principal is None:
+            row = self._one("SELECT COALESCE(SUM(cost), 0) AS c FROM ai_run WHERE created_at >= ?", (day,))
+        else:
+            row = self._one("SELECT COALESCE(SUM(cost), 0) AS c FROM ai_run WHERE created_at >= ? AND principal = ?",
+                            (day, principal))
         return float(row["c"]) if row else 0.0
+
+    def spend_chat_budget(self, who: Principal) -> None:
+        """Count one chat message against `who`'s hourly probe budget, before the message is redacted or sent to a
+        model. The reply of a model can show whether a typed word was hidden, which makes chat a way to test guesses
+        at an answer. A caller with answers:read is exempt. Raises Forbidden when the budget is gone."""
+        self._spend_probe_budget(who, "chat")
 
     def create_session(self, who: Principal, title: str = "", riddle_id: int | None = None) -> Row:
         """Open a chat session owned by `who`. The title is redacted for everyone, so a typed answer never becomes
