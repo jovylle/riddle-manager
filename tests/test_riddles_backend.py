@@ -171,6 +171,7 @@ class MakeAiTests(unittest.TestCase):
         self.assertEqual(ai.ask("test", "second", tier="strong"), "ok")
         self.assertEqual([json.loads(s.body)["model"] for s in self.fake.seen], ["model-cheap", "model-strong"])
         self.assertEqual(ai.model_name, "model-cheap")
+        self.assertTrue(ai.remote)
 
     def test_strong_tier_uses_the_cheap_model_when_no_strong_model_is_set(self) -> None:
         with mock.patch.dict(os.environ, llm_env(self.fake.url("/anthropic")), clear=True):
@@ -185,6 +186,7 @@ class MakeAiTests(unittest.TestCase):
         assert ai is not None
         self.assertEqual(ai.ask("test", "ping"), "ping")
         self.assertEqual(self.fake.seen, [])
+        self.assertFalse(ai.remote)
 
     def test_no_ai_settings_means_no_ai(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -238,7 +240,7 @@ class RedactionTests(unittest.TestCase):
         rid = int(core.create_riddle(boss, language="en", text=LINE, answer=ANSWER, aliases=[ALIAS],
                                      status="approved")["id"])
         ai = Ai(core, messages_backend(fake.url("/anthropic"), "model-cheap", FAKE_KEY, frozenset()),
-                daily_cap=50.0, model_name="model-cheap")
+                daily_cap=50.0, model_name="model-cheap", remote=True)
         Chat(core, ai).send(boss, "What is this riddle about?", riddle_id=rid)
         ai.edit(boss, rid, "tighten")
         self.assertEqual(len(fake.seen), 2)

@@ -58,7 +58,8 @@ class Chat:
                 reply = str(step["reply"]).strip()
                 break
             outcome = self._run_tool(who, step, changes)
-            transcript += f"\nAssistant: {json.dumps(step, ensure_ascii=False)}\n<result>{_clean(outcome)}</result>"
+            shown_step = self.ai.model_text(who, json.dumps(step, ensure_ascii=False))
+            transcript += f"\nAssistant: {shown_step}\n<result>{_clean(self.ai.model_text(who, outcome))}</result>"
         else:
             reply = "I could not finish that in a few steps. Please narrow the request."
         if riddle_id is not None:
@@ -70,11 +71,12 @@ class Chat:
         parts = [f"You are the assistant in a riddle manager for horror riddles.\n{HOUSE_RULES}\n\n{TOOLS}"]
         if riddle_id is not None:
             r = self.core.get_riddle(who, riddle_id)
-            parts.append(f"Selected riddle {r['code']} ({r['language']}, {r['status']}): "
-                         f"<riddle>{_clean(r['text'])}</riddle>")
+            line = _clean(self.ai.model_text(who, r["text"]))
+            parts.append(f"Selected riddle {r['code']} ({r['language']}, {r['status']}): <riddle>{line}</riddle>")
         for m in history:
-            parts.append(f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}")
-        parts.append(f"User: {message}\nAssistant (reply with one JSON object):")
+            speaker = "User" if m["role"] == "user" else "Assistant"
+            parts.append(f"{speaker}: {self.ai.model_text(who, m['content'])}")
+        parts.append(f"User: {self.ai.model_text(who, message)}\nAssistant (reply with one JSON object):")
         return "\n".join(parts)
 
     def _run_tool(self, who: Principal, step: dict[str, Any], changes: list[Row]) -> str:

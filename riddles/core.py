@@ -6,7 +6,8 @@ Gotchas:
 - `check_text` answers with positions only and is rate limited for principals without `answers:read`,
   so it cannot be used to guess the answer word by word.
 - Versions store the answer too. They follow the same visibility rule as the riddle.
-- Reads of the answer by the AI layer use `_secret_terms`, which is private to this module.
+- Reads of the answer by the AI layer use `_secret_terms`, which is private to this module. The AI layer
+  gets only redacted text back from `redact_for_model`, never the terms.
 """
 from __future__ import annotations
 
@@ -634,6 +635,17 @@ class Core:
     def scrub_for(self, who: Principal, ref: Ref, text: str) -> str:
         """Remove the answer from `text` unless `who` may read answers."""
         return self._hide(who, int(self._row(ref, include_deleted=True)["id"]), text)
+
+    def redact_for_model(self, who: Principal, text: str) -> str:
+        """`text` with every riddle's answer and aliases removed, for a prompt to a remote model. Returns text only.
+
+        All riddles, not one: riddle text and free text (a chat message, a tool result) may name another riddle's
+        answer. No term is ever returned to the caller.
+        """
+        who.require(SCOPE_AI)
+        terms = [self._unseal(r["answer"]) for r in self._all("SELECT answer FROM riddle WHERE answer != ''")]
+        terms += [self._unseal(r["alias"]) for r in self._all("SELECT alias FROM riddle_alias")]
+        return leak.redact(text, terms) if terms else text
 
     def record_ai_run(self, feature: str, model: str, tokens: int = 0, cost: float = 0.0) -> None:
         with self._tx():

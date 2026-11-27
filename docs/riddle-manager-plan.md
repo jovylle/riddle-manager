@@ -8,7 +8,7 @@
 |---|---|
 | Stack | Python, standard library only, package `riddles/` (no Node, Hono or React). `sqlite3`, `http.server`, a JSON-RPC stdio MCP server, plain HTML and JS UI. |
 | Location | Its own repo, `lab/riddle-manager` (first built inside `lab-agent`, moved on 2026-11-27, ADR 0003). The database and backups live in `~/riddle-videos/manager/`, never in git. |
-| AI model | Headless CLI through `riddles/backend.py` `cli_backend`, set by the env vars `RIDDLES_AI_CMD` (default model) and `RIDDLES_AI_STRONG_CMD`. No API key and no new domain. A daily cost cap applies. Ollama on the MiniPc can be added later as another backend. |
+| AI model | Two backends in `riddles/backend.py`. Local: a headless CLI from `RIDDLES_AI_CMD` (default model) and `RIDDLES_AI_STRONG_CMD`, which may receive answers. Remote: an Anthropic Messages API endpoint from `RIDDLES_LLM_BASE` (ADR 0005), which never receives an answer or alias; answer-only features are refused there. A daily cost cap applies. Ollama on the MiniPc can be added later as another local backend. |
 | Answers | Video-thread tokens never get `answers:read`. Guardrail now, optional encryption in phase 7. |
 | Table | One `riddle` table with a `language` field (`tl`, `en`). |
 | AI edits | Always a pending change that the user accepts or rejects. |

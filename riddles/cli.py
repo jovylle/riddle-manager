@@ -146,7 +146,7 @@ def _http_ai(core: Core) -> Ai:
         strong = messages_backend(base, strong_model, key, hosts) if strong_model else None
     except ValueError as exc:
         raise RiddleError(f"RIDDLES_LLM_BASE refused: {exc}") from None
-    return Ai(core, cheap, strong, model_name=model)
+    return Ai(core, cheap, strong, model_name=model, remote=True)
 
 
 def make_ai(core: Core) -> Ai | None:

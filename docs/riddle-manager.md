@@ -58,7 +58,12 @@ export RIDDLES_AI_STRONG_CMD='<stronger model command>'   # optional, used for T
 
 Both: `export RIDDLES_AI_DAILY_CAP=50` sets the cost units per UTC day (default 50).
 
-AI never changes a riddle by itself. `edit` and `rate` store a pending change that you accept or reject. `generate` creates drafts. Only `rate`, `guesses` and the cast draft send the answer to the model. With `RIDDLES_LLM_BASE` set, those three calls send the answer to that provider.
+AI never changes a riddle by itself. `edit` and `rate` store a pending change that you accept or reject. `generate` creates drafts.
+
+The two backends follow different rules (ADR 0005: a model provider is untrusted):
+
+- **Local command** (`RIDDLES_AI_CMD`, `Ai(remote=False)`): the prompts are sent as they are. `rate`, `guesses` and the cast draft send the answer to this command, which runs on this machine.
+- **Endpoint** (`RIDDLES_LLM_BASE`, `Ai(remote=True)`): a provider outside this machine never receives an answer or an alias. `rate`, `guesses` and the cast draft refuse before any call with "this feature needs the answer, so it only runs with a local model". Every other prompt (edit, translate, generate, chat) has the answer and aliases of every riddle replaced by `[hidden]` first, including the riddle text, the selection, the chat message, the history and the tool results (`Core.redact_for_model`). A riddle whose text names an answer is therefore still editable, but a proposed change may show `[hidden]` where the answer was. Check it before you accept.
 
 ## Encrypting the answers (vault)
 

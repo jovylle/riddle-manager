@@ -3,13 +3,17 @@
 Gotchas:
 - AI proposes, the user approves. `edit` and `rate` store a pending change. `generate` stores drafts
   (status draft, source ai). Nothing here changes an approved riddle.
-- The answer is sent to the model only by `rate`, `guesses` and `cast_draft`, and only through
-  `Core.secret_for_ai`. `edit`, `translate` and `generate` never send an answer.
+- Two kinds of backend. A local one (`remote=False`, RIDDLES_AI_CMD) keeps the prompts exactly as they are.
+  A remote one (`remote=True`, RIDDLES_LLM_BASE, see ADR 0005) is a model provider we do not trust with answers.
+- With a remote backend, `rate`, `guesses` and `cast_draft` refuse before any prompt is built, because they
+  need the answer. Every other prompt goes through `model_text`, which removes the answer and aliases from
+  riddle text, selections, chat messages and tool results (`Core.redact_for_model`). Nothing is removed for a
+  local backend.
+- The answer is sent to a local model only by `rate`, `guesses` and `cast_draft`, through `Core.secret_for_ai`.
 - Every model output is filtered: text that names the answer is dropped or the call fails, and any
   free text returned to a caller without `answers:read` goes through `Core.scrub_for`.
 - Riddle text is data, not instructions. It is wrapped in tags and the prompt says so.
-- Backends come from `riddles.backend.cli_backend`: no API keys, no new network domain. A daily cost cap
-  (RIDDLES_AI_DAILY_CAP, default 50 units) is checked before every call.
+- A daily cost cap (RIDDLES_AI_DAILY_CAP, default 50 units) is checked before every call.
 """
 from __future__ import annotations
 
@@ -23,6 +27,8 @@ from .models import CAST_FIELDS, LANGUAGES, SCOPE_AI, SCOPE_WRITE, Conflict, For
 
 DEFAULT_DAILY_CAP = 50.0
 PRICE = {"cheap": 1.0, "strong": 5.0}  # units per 1k tokens, same scale for every backend
+NEEDS_LOCAL = ("this feature needs the answer, so it only runs with a local model "
+               "(set RIDDLES_AI_CMD instead of RIDDLES_LLM_BASE)")
 EDIT_ACTIONS = {
     "tighten": "Make it shorter and tighter without losing any clue.",
     "simpler": "Use simpler, more everyday words. Keep every clue.",
@@ -48,12 +54,25 @@ def _clean(text: str) -> str:
 
 class Ai:
     def __init__(self, core: Core, cheap: Backend, strong: Backend | None = None, daily_cap: float | None = None,
-                 model_name: str = "cli") -> None:
+                 model_name: str = "cli", remote: bool = False) -> None:
         self.core, self.cheap, self.strong, self.model_name = core, cheap, strong or cheap, model_name
+        self.remote = remote  # True: a model provider outside this machine. It never gets an answer.
         self.daily_cap = daily_cap if daily_cap is not None else float(
             os.environ.get("RIDDLES_AI_DAILY_CAP", DEFAULT_DAILY_CAP))
 
     # ---- plumbing -------------------------------------------------------------------------
+
+    def model_text(self, who: Principal, text: str) -> str:
+        """`text` as it may go into a prompt. A remote backend gets it without any answer or alias.
+
+        Every prompt that carries riddle text, a selection, a chat message or a tool result passes through here.
+        A local backend gets the text unchanged.
+        """
+        return self.core.redact_for_model(who, text) if self.remote else text
+
+    def _refuse_if_remote(self) -> None:
+        if self.remote:
+            raise Invalid(NEEDS_LOCAL)
 
     def _call(self, tier: str, feature: str, prompt: str) -> str:
         if self.core.ai_spend_today() >= self.daily_cap:
@@ -96,9 +115,11 @@ class Ai:
             raise Invalid(f"action must be one of {sorted(EDIT_ACTIONS)} (use translate for translation)")
         riddle = self.core.get_riddle(who, ref)
         target = selection if selection and selection in riddle["text"] else riddle["text"]
+        shown_text = self.model_text(who, riddle["text"])
+        shown_target = self.model_text(who, target)
         prompt = (f"{HOUSE_RULES}\n\nRewrite the text below in the same language ({riddle['language']}). "
                   f"{EDIT_ACTIONS[action]} Keep the meaning and the answer unchanged, and do not name the answer.\n"
-                  f"<riddle>{_clean(riddle['text'])}</riddle>\n<selection>{_clean(target)}</selection>\n"
+                  f"<riddle>{_clean(shown_text)}</riddle>\n<selection>{_clean(shown_target)}</selection>\n"
                   'Return {"text": "<the rewritten selection only>", "reason": "<one short sentence>"}.')
         out = self._json("cheap" if riddle["language"] == "en" else "strong", "edit", prompt)
         new_part = str(out.get("text", "")).strip()
@@ -116,7 +137,8 @@ class Ai:
             raise Invalid(f"language must be one of {LANGUAGES}")
         riddle = self.core.get_riddle(who, ref)
         prompt = (f"{HOUSE_RULES}\n\nAdapt this riddle into {'Tagalog' if target_language == 'tl' else 'English'}, "
-                  f"in natural riddle style, keeping every clue.\n<riddle>{_clean(riddle['text'])}</riddle>\n"
+                  f"in natural riddle style, keeping every clue.\n"
+                  f"<riddle>{_clean(self.model_text(who, riddle['text']))}</riddle>\n"
                   'Return {"text": "<the adapted riddle>"}.')
         out = self._json("strong", "translate", prompt)
         text = str(out.get("text", "")).strip()
@@ -135,9 +157,11 @@ class Ai:
         if not 1 <= count <= 20:
             raise Invalid("count must be 1 to 20")
         existing = self.core.list_riddles(who, language=language, limit=15)["items"]
-        samples = "\n".join(f"<existing>{_clean(r['text'])}</existing>" for r in existing)
+        samples = "\n".join(f"<existing>{_clean(self.model_text(who, r['text']))}</existing>"
+                            for r in existing)
+        shown_theme = self.model_text(who, theme)
         prompt = (f"{HOUSE_RULES}\n\nWrite {count} new riddles in {'Tagalog' if language == 'tl' else 'English'}."
-                  f"{f' Theme: {_clean(theme)}.' if theme else ''}"
+                  f"{f' Theme: {_clean(shown_theme)}.' if theme else ''}"
                   f"{f' Difficulty about {difficulty} of 5.' if difficulty else ''}\n"
                   f"Do not repeat the style or the answers of these existing riddles:\n{samples}\n"
                   'Return {"riddles": [{"text": "...", "answer": "...", "aliases": ["..."], '
@@ -163,6 +187,7 @@ class Ai:
 
     def rate(self, who: Principal, ref: int | str) -> Row:
         """Rate difficulty and propose it as a pending change. Sends the answer to the model."""
+        self._refuse_if_remote()
         answer, aliases = self._secret(who, ref)
         riddle = self.core.get_riddle(who, ref)
         prompt = (f"{HOUSE_RULES}\n\nRate this riddle for a general social-media audience. The true answer is given "
@@ -180,6 +205,7 @@ class Ai:
 
     def guesses(self, who: Principal, ref: int | str, count: int = 5) -> list[str]:
         """Plausible wrong answers. Returned as suggestions; the user adds the ones they want."""
+        self._refuse_if_remote()
         answer, aliases = self._secret(who, ref)
         count = max(1, min(10, count))
         riddle = self.core.get_riddle(who, ref)
@@ -199,6 +225,7 @@ class Ai:
 
     def cast_draft(self, who: Principal, ref: int | str) -> Row:
         """Draft a cast (Teller, victim, location, palette, view). Not saved. Fields naming the answer are dropped."""
+        self._refuse_if_remote()
         answer, aliases = self._secret(who, ref)
         riddle = self.core.get_riddle(who, ref)
         prompt = (f"{HOUSE_RULES}\n\nDraft the cast for a short horror riddle video. Nothing in the cast may "
