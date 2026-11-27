@@ -98,8 +98,9 @@ class ReplyOracleTests(unittest.TestCase):
 
     def test_old_replies_and_tool_rows_are_hidden_whole_on_read(self) -> None:
         sid = int(self.core.create_session(self.ann, "talk")["id"])
-        for role in ("assistant", "tool"):
-            self.core.add_message(self.ann, sid, role, f"maybe {ANSWER} or {OTHER}")
+        for role in ("assistant", "tool"):  # rows from before a row was decided when it was written
+            self.core.conn.execute("INSERT INTO chat_message (session_id, role, content, created_at) VALUES (?,?,?,?)",
+                                   (sid, role, f"maybe {ANSWER} or {OTHER}", "2026-01-01T00:00:00+00:00"))
         self.core.add_message(self.ann, sid, "assistant", "fine")
         self.assertEqual([m["content"] for m in self.core.messages(self.ann, sid)],
                          [MESSAGE_HIDDEN, MESSAGE_HIDDEN, "fine"])

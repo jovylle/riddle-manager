@@ -16,9 +16,9 @@ Gotchas:
 - A message is at most MAX_CHAT_CHARS characters. Each message from a caller without answers:read is charged by
   its distinct words to the shared hourly word budget (`Core.spend_chat_budget`) before it is stored, redacted or
   sent, because redaction and the model's reply can show whether a typed word was hidden.
-- If redaction would change a message from a caller without answers:read, the stored message and the session title
-  become one fixed placeholder (`Core.shown_message`) and the model gets the redacted text. Nothing the caller
-  typed comes back with '[hidden]' marks.
+- If a message from a caller without answers:read names a protected term, the stored message, the session title and
+  the reply become one fixed placeholder (`Core.shown_message`) and the model is not called at all: a model that got
+  the text with a mark in it could say where the match was. Nothing the caller typed comes back with marks.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from typing import Any
 
 from .ai import HOUSE_RULES, Ai, _clean
 from .backend import parse_json
-from .core import MAX_CHAT_CHARS, Core, Row
+from .core import MAX_CHAT_CHARS, MESSAGE_HIDDEN, Core, Row
 from .models import SCOPE_AI, SCOPE_WRITE, Conflict, Invalid, Principal, RiddleError
 
 MAX_STEPS = 3
@@ -67,8 +67,11 @@ class Chat:
             session_id = int(self.core.create_session(who, title, riddle_id)["id"])
         history = self.core.messages(who, session_id)[-HISTORY:]
         self.core.add_message(who, session_id, "user", shown)
-        # The model gets the redacted text when the stored one was replaced, so its reply cannot echo the guess.
-        prompt_message = message if shown == message else self.core.redact_for_model(who, message)
+        if shown != message:
+            # No model call: whatever text it got would show the match ('reply with the position of the hidden word').
+            self.core.add_message(who, session_id, "assistant", MESSAGE_HIDDEN)
+            return {"session_id": session_id, "reply": MESSAGE_HIDDEN, "changes": []}
+        prompt_message = message
         transcript = self._context(who, riddle_id, history, prompt_message)
         changes: list[Row] = []
         reply = ""

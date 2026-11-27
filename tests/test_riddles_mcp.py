@@ -5,7 +5,7 @@ import unittest
 from typing import Any
 
 from riddles import models
-from riddles.core import Core, Row
+from riddles.core import MESSAGE_HIDDEN, Core, Row
 from riddles.db import connect
 from riddles.mcp import LATEST_VERSION, McpServer, run
 from riddles.models import Principal, admin, with_scopes
@@ -195,8 +195,8 @@ class AnswerSafetyTests(Fixture):
         got = payload(call(self.server(), "get_riddle", {"ref": self.rid}))
         self.assertNotIn("answer", got)
         self.assertNotIn("aliases", got)
-        self.assertEqual(got["notes"], "the answer is [hidden]")
-        self.assertEqual(got["theme"], "[hidden] nights")
+        self.assertEqual(got["notes"], MESSAGE_HIDDEN)
+        self.assertEqual(got["theme"], MESSAGE_HIDDEN)
 
     def test_admin_can_get_the_answer(self) -> None:
         got = payload(call(self.server(admin()), "get_answer", {"ref": self.rid}))

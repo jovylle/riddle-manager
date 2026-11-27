@@ -126,7 +126,7 @@ class WordBudgetTests(unittest.TestCase):
 
     def test_every_comparing_path_is_charged_by_word(self) -> None:
         who = writer()
-        self.core.update_riddle(who, self.rid, {"notes": "one two three"})
+        self.core.update_riddle(who, self.rid, {"notes": "one two three"}, reason="one")
         self.core.set_cast(who, self.rid, {"loc": "four five", "pal": "four"})
         self.core.add_wrong_guess(who, self.rid, "six seven")
         self.core.propose_change(who, self.rid, {"notes": "eight"}, "nine ten", "ai:x")
@@ -185,17 +185,21 @@ class ChatProbeTests(unittest.TestCase):
         stored = self.core.conn.execute("SELECT content FROM chat_message WHERE role = 'user'").fetchone()["content"]
         self.assertEqual(stored, MESSAGE_HIDDEN)
 
-    def test_the_model_gets_the_redacted_text_not_the_guess(self) -> None:
-        self.chat.send(self.ann, f"is it {ANSWER}?")
-        self.assertNotIn(ANSWER, self.model.prompts[0])
-        self.assertIn("[hidden]", self.model.prompts[0])
+    def test_the_model_is_not_called_when_the_message_hit_a_term(self) -> None:
+        out = self.chat.send(self.ann, f"is it {ANSWER}?")
+        self.assertEqual(self.model.prompts, [])  # a model that saw '[hidden]' could say where the match was
+        self.assertEqual(out["reply"], MESSAGE_HIDDEN)
+        self.assertEqual(out["changes"], [])
+        stored = self.core.conn.execute("SELECT role, content FROM chat_message ORDER BY id").fetchall()
+        self.assertEqual([(r["role"], r["content"]) for r in stored],
+                         [("user", MESSAGE_HIDDEN), ("assistant", MESSAGE_HIDDEN)])
 
     def test_a_probe_cannot_hide_behind_a_used_up_ai_cap(self) -> None:
         chat = Chat(self.core, Ai(self.core, self.model, daily_cap=0.0, model_name="fake"))
+        out = chat.send(self.ann, f"is it {ANSWER}?")  # hit: no model call at all, so the cap makes no difference
+        self.assertEqual(out["reply"], MESSAGE_HIDDEN)
         with self.assertRaises(Forbidden):
-            chat.send(self.ann, f"is it {ANSWER}?")
-        stored = self.core.conn.execute("SELECT content FROM chat_message").fetchall()
-        self.assertEqual([r["content"] for r in stored], [MESSAGE_HIDDEN])
+            chat.send(self.ann, "a quiet question")  # a miss needs the model, and the cap stops it
         self.assertNotIn("[hidden]", self.shown(self.core.sessions(self.ann)[0]["id"]))
 
     def test_a_message_without_a_hit_is_stored_as_typed_and_the_owner_keeps_the_old_behaviour(self) -> None:
@@ -284,7 +288,8 @@ class EpisodeGlueTests(unittest.TestCase):
         text = json.dumps(rows).casefold()
         for secret in (ANSWER, OTHER, ALIAS):
             self.assertNotIn(secret, text)
-        self.assertIn("[hidden]", text)
+        self.assertNotIn("[hidden]", text)
+        self.assertIn(MESSAGE_HIDDEN.casefold(), text)
 
     def test_glued_answers_are_hidden_in_every_text_field(self) -> None:
         self.check(self.core.episodes(self.reader, self.rid))

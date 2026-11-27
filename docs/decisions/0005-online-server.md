@@ -27,6 +27,15 @@ Consequences:
 - The model provider sees riddle text with answers removed. Pick a provider accordingly.
 - Hosting cost is a separate decision (a small VPS or the MiniPc, plus a domain or a test-only quick tunnel).
 
+Probing (added 2026-11-28, after four independent reviews):
+
+A token without `answers:read` can learn something about the answers from any place where the output depends on them. Three rules close the whole class; `riddles/core.py` is where they are kept.
+- A. Text is never shown partly hidden. If any term (any riddle's answer, alias or old answer) matches a stored free-text field, the whole field is replaced by `MESSAGE_HIDDEN`. There are no `[hidden]` marks, because a mark shows where a word matched. A proposed answer or alias counts as a term only after it is accepted.
+- B. Every write of free text by such a token is charged to the word budget before it is stored or compared: riddle fields, tags and reasons (create and edit), cast, wrong guesses, proposals (fields and reason), episode fields and chat messages. The budget is 200 units per token name per hour; one unit buys one word of up to 6 characters, and a longer word costs more. A text over 600 characters (2000 for chat) is refused. A normal episode call costs 1 to 8 units.
+- C. What the caller sees about text it wrote may depend on a secret only through that placeholder, and each such bit was paid for under B. A chat row is decided once, when it is written (`decided` in migration 7), so reading it again cannot test answers added later. When a chat message hits a term the model is not called.
+
+Limits that keep the term list honest: at most 10 aliases at once and 20 open proposals per token name. The decrypted term list is kept in memory and dropped on a write that can change it, so one call does not decrypt everything again. The owner's token (with `answers:read`) is exempt from all of this.
+
 Build order:
 1. Done: https client with a host allow-list.
 2. HTTP MCP endpoint, per-client token handling, and the chat interface as a plain API client.

@@ -115,10 +115,11 @@ class ProbeBudgetTests(unittest.TestCase):
         c, rid = self.core, self.rid
         return {
             "check_text": lambda w, t: c.check_text(w, rid, t),
-            "update_riddle": lambda w, t: c.update_riddle(w, rid, {"notes": t}),
+            "update_riddle": lambda w, t: c.update_riddle(w, rid, {"notes": t}, reason=t),
             "set_cast": lambda w, t: c.set_cast(w, rid, {"loc": t}),
             "add_wrong_guess": lambda w, t: c.add_wrong_guess(w, rid, t),
-            "propose_change": lambda w, t: c.propose_change(w, rid, {"notes": t}, t, "ai:x"),
+            "propose_change": lambda w, t: c.reject_change(
+                w, int(c.propose_change(w, rid, {"notes": t}, t, "ai:x")["id"])),
             "answer_exists": lambda w, t: c.answer_exists(w, t),
             "names_answer": lambda w, t: c.names_answer(w, rid, t),
         }
@@ -145,7 +146,7 @@ class ProbeBudgetTests(unittest.TestCase):
         for i in range(33):  # 3 units each: a text that names the answer (refused) and one that does not (accepted)
             text = ANSWER if i % 2 else "x" * len(ANSWER)
             try:
-                self.core.update_riddle(self.who, self.rid, {"notes": text})
+                self.core.update_riddle(self.who, self.rid, {"notes": text}, reason=text)
             except Conflict:
                 pass
         with self.assertRaises(Forbidden):  # 101 + 99 units: nothing is left, whichever way the edits went
@@ -284,8 +285,10 @@ class ChatHistoryTests(unittest.TestCase):
 
     def test_messages_and_titles_are_redacted_on_read_for_a_caller_without_answers_read(self) -> None:
         sid = int(self.core.create_session(self.ann, "talk")["id"])
-        self.core.add_message(self.ann, sid, "user", f"is it {ANSWER} or {ALIAS}?")
-        self.core.conn.execute("UPDATE chat_session SET title = ? WHERE id = ?", (f"old {ANSWER} title", sid))
+        self.core.conn.execute("INSERT INTO chat_message (session_id, role, content, created_at) VALUES (?,?,?,?)",
+                               (sid, "user", f"is it {ANSWER} or {ALIAS}?", "2026-01-01T00:00:00+00:00"))
+        self.core.conn.execute("UPDATE chat_session SET title = ?, decided = 0 WHERE id = ?",
+                               (f"old {ANSWER} title", sid))
         shown = json.dumps([self.core.messages(self.ann, sid), self.core.sessions(self.ann)])
         self.assertNotIn(ANSWER, shown)
         self.assertNotIn(ALIAS, shown)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
+from functools import lru_cache
 
 MIN_TERM = 3
 
@@ -39,15 +40,21 @@ def normalise(text: str) -> tuple[str, list[int]]:
     return "".join(out), index
 
 
+@lru_cache(maxsize=8192)
+def _needle(term: str) -> str:
+    """The normalised form of a protected term, worked out once per distinct term, not once per text it is tried on."""
+    return normalise(term)[0]
+
+
 def find_hits(text: str, terms: list[str]) -> list[dict[str, int]]:
     """Every occurrence of any term, as {start, end} in `text` (end exclusive). Sorted, no term echoed."""
     flat, index = normalise(text)
     hits: list[dict[str, int]] = []
-    short = [t for t in terms if 0 < len(normalise(t)[0]) < MIN_TERM]
+    needles = [_needle(t) for t in terms]
+    short = [t for t, n in zip(terms, needles, strict=True) if 0 < len(n) < MIN_TERM]
     if short:
         hits += find_word_hits(text, short)
-    for term in terms:
-        needle, _ = normalise(term)
+    for needle in needles:
         if len(needle) < MIN_TERM:
             continue
         at = flat.find(needle)
@@ -104,7 +111,7 @@ def find_word_hits(text: str, terms: list[str]) -> list[dict[str, int]]:
     flat, index, word = _word_map(text)
     hits: list[dict[str, int]] = []
     for term in terms:
-        needle, _ = normalise(term)
+        needle = _needle(term)
         if not needle:
             continue
         at = flat.find(needle)

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from riddles import leak
-from riddles.core import CHECK_MESSAGE, WORD_BUDGET_PER_HOUR, Core
+from riddles.core import CHECK_MESSAGE, MESSAGE_HIDDEN, WORD_BUDGET_PER_HOUR, Core
 from riddles.db import connect
 from riddles.models import Conflict, Forbidden, Invalid, NotFound, Principal, admin, with_scopes
 
@@ -81,8 +81,8 @@ class AnswerSafetyTests(unittest.TestCase):
 
     def test_free_text_fields_are_redacted_for_thread_token(self) -> None:
         got = self.core.get_riddle(self.video, self.rid)
-        self.assertEqual(got["notes"], "the answer is [hidden]")
-        self.assertEqual(got["theme"], "[hidden] nights")
+        self.assertEqual(got["notes"], MESSAGE_HIDDEN)  # whole, never with a mark that shows where the word was
+        self.assertEqual(got["theme"], MESSAGE_HIDDEN)
 
     def test_admin_sees_the_answer(self) -> None:
         got = self.core.get_riddle(self.boss, self.rid)
@@ -141,7 +141,7 @@ class AnswerSafetyTests(unittest.TestCase):
 
     def test_cast_line_is_redacted_for_a_thread_token(self) -> None:
         self.core.set_cast(self.boss, self.rid, {"line": f"the {ANSWER} clicks"}, strict=False)
-        self.assertEqual(self.core.get_cast(self.video, self.rid)["line"], "the [hidden] clicks")
+        self.assertEqual(self.core.get_cast(self.video, self.rid)["line"], MESSAGE_HIDDEN)
 
     def test_pending_change_reason_is_scrubbed(self) -> None:
         ai = with_scopes("ai", ("riddles:read", "ai:use"))

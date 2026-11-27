@@ -156,6 +156,14 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE leak_check ADD COLUMN units INTEGER NOT NULL DEFAULT 1
     """,
+    # A chat row (and a session title) is hidden or shown once, when it is written; `decided` = 1 marks that. Old rows
+    # stay 0, so they are still compared with the current terms on every read. A proposal records the principal that
+    # made it, for the cap on open proposals per principal.
+    """
+    ALTER TABLE chat_message ADD COLUMN decided INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chat_session ADD COLUMN decided INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE pending_change ADD COLUMN principal TEXT NOT NULL DEFAULT ''
+    """,
 ]
 
 
