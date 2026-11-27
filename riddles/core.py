@@ -16,6 +16,9 @@ Gotchas:
   with '[hidden]' marks that would show where a guess matched. The same holds for the model's reply and tool
   rows (`shown_reply`): a reply that redaction would change at all is replaced whole, and its words are charged.
 - Versions store the answer too. They follow the same visibility rule as the riddle.
+- Stored free text read back (versions, cast, wrong guesses, pending changes, episodes) is redacted by substring against
+  every answer, alias and old answer, not only the riddle's own as whole words. `_hidden_terms` reads that list once
+  per public call and passes it down; it is never cached across calls.
 - Reads of the answer by the AI layer use `_secret_terms`, which is private to this module. The AI layer
   gets only redacted text back from `redact_for_model`, never the terms.
 """
@@ -157,10 +160,17 @@ class Core:
         rows = self._all("SELECT alias FROM riddle_alias WHERE riddle_id = ?", (riddle_id,))
         return terms + [self._unseal(r["alias"]) for r in rows]
 
-    def _hide(self, who: Principal, riddle_id: int, value: str) -> str:
-        if who.can(SCOPE_ANSWERS) or not value:
-            return value
-        return leak.redact(value, self._secret_terms(riddle_id), words=True)
+    def _hidden_terms(self, who: Principal) -> list[str]:
+        """What to redact for `who`: every answer, alias and old answer (see `_every_secret_term`), or nothing for a
+        caller with answers:read. A public method calls this once and passes the list down; it is never cached, so
+        it cannot be stale and needs no lock."""
+        return [] if who.can(SCOPE_ANSWERS) else self._every_secret_term()
+
+    @staticmethod
+    def _hide(terms: list[str], value: str) -> str:
+        """`value` with every hit of `terms` replaced, by substring ('05<answer>' is hidden too). `terms` is empty for
+        a caller with answers:read, which leaves the value as it is."""
+        return leak.redact(value, terms) if value and terms else value
 
     def _refuse_answer_in(self, descriptive: bool, terms: list[str], /, **fields: str | Sequence[str]) -> None:
         """Raise if any field names the answer or an alias. The message never holds the term.
@@ -248,11 +258,10 @@ class Core:
         answer glued to other text, is hidden. `terms` is the list from `_every_secret_term`; a caller that presents
         many rows reads it once and passes it in."""
         rid = int(row["id"])
-        reader = who.can(SCOPE_ANSWERS)
-        found: list[str] = [] if reader else (self._every_secret_term() if terms is None else terms)
+        found = self._hidden_terms(who) if terms is None else terms
 
         def hide(value: str) -> str:
-            return leak.redact(value, found) if value else value
+            return self._hide(found, value)
 
         out: Row = {
             "id": rid, "code": row["code"], "language": row["language"], "text": hide(row["text"]),
@@ -410,7 +419,7 @@ class Core:
         if status:
             where.append("r.status = ?")
             args.append(status)
-        terms: list[str] = [] if who.can(SCOPE_ANSWERS) else self._every_secret_term()  # once per request
+        terms = self._hidden_terms(who)  # once per request
         if (tag or q) and not who.can(SCOPE_ANSWERS):
             # Stored text can name an answer in old data. Matching on it would show which words are answers.
             named = [int(r["id"]) for r in self._all("SELECT * FROM riddle") if self._names_any_answer(r, terms)]
@@ -453,11 +462,11 @@ class Core:
     def versions(self, who: Principal, ref: Ref) -> list[Row]:
         who.require(SCOPE_READ)
         rid = int(self._row(ref, include_deleted=True)["id"])
+        terms = self._hidden_terms(who)
         out: list[Row] = []
         for v in self._all("SELECT * FROM riddle_version WHERE riddle_id = ? ORDER BY id DESC", (rid,)):
-            item: Row = {"id": v["id"], "text": self._hide(who, rid, v["text"]), "author": v["author"],
-                         "reason": v["reason"],
-                         "created_at": v["created_at"]}
+            item: Row = {"id": v["id"], "text": self._hide(terms, v["text"]), "author": self._hide(terms, v["author"]),
+                         "reason": self._hide(terms, v["reason"]), "created_at": v["created_at"]}
             if who.can(SCOPE_ANSWERS):
                 item["answer"] = self._unseal(v["answer"])
             out.append(item)
@@ -480,7 +489,8 @@ class Core:
         row = self._one("SELECT * FROM cast_member WHERE riddle_id = ?", (rid,))
         if row is None:
             return {f: "" for f in CAST_FIELDS}
-        return {f: self._hide(who, rid, row[f]) for f in CAST_FIELDS}
+        terms = self._hidden_terms(who)
+        return {f: self._hide(terms, row[f]) for f in CAST_FIELDS}
 
     def set_cast(self, who: Principal, ref: Ref, cast: Mapping[str, str], strict: bool = True) -> Row:
         who.require(SCOPE_WRITE)
@@ -508,8 +518,12 @@ class Core:
         rid = int(row["id"])
         cast_row = self._one("SELECT * FROM cast_member WHERE riddle_id = ?", (rid,))
         cast = {f: (cast_row[f] if cast_row else "") for f in CAST_FIELDS}
-        terms = self._secret_terms(rid)
-        if leak.find_word_hits(row["text"], terms) or any(leak.find_word_hits(v, terms) for v in cast.values()):
+        if who.can(SCOPE_ANSWERS):
+            terms = self._secret_terms(rid)
+            named = leak.find_word_hits
+        else:  # any riddle's answer, also glued to other text: this export goes into a prompt
+            terms, named = self._every_secret_term(), leak.find_hits
+        if named(row["text"], terms) or any(named(v, terms) for v in cast.values()):
             raise Conflict("the line or the cast contains the answer; fix it before exporting")
         return {"id": rid, "code": row["code"], "language": row["language"], "line": row["text"], "cast": cast}
 
@@ -531,19 +545,16 @@ class Core:
                 self.conn.execute(f"UPDATE episode SET {cols} WHERE riddle_id = ? AND number = ?",
                                   (*fields.values(), rid, str(number)))
             row = self._one("SELECT * FROM episode WHERE riddle_id = ? AND number = ?", (rid, str(number)))
-        return self._present_episode(who, row, self._episode_terms(who)) if row else {}
+        return self._present_episode(who, row, self._hidden_terms(who)) if row else {}
 
     def episodes(self, who: Principal, ref: Ref | None = None) -> list[Row]:
         who.require(SCOPE_READ)
-        terms = self._episode_terms(who)
+        terms = self._hidden_terms(who)
         if ref is None:
             return [self._present_episode(who, r, terms) for r in self._all("SELECT * FROM episode ORDER BY id")]
         rid = int(self._row(ref)["id"])
         return [self._present_episode(who, r, terms)
                 for r in self._all("SELECT * FROM episode WHERE riddle_id = ? ORDER BY id", (rid,))]
-
-    def _episode_terms(self, who: Principal) -> list[str]:
-        return [] if who.can(SCOPE_ANSWERS) else self._every_secret_term()
 
     @staticmethod
     def _present_episode(who: Principal, row: sqlite3.Row, terms: list[str]) -> Row:
@@ -583,7 +594,8 @@ class Core:
     def wrong_guesses(self, who: Principal, ref: Ref) -> list[str]:
         who.require(SCOPE_READ)
         rid = int(self._row(ref)["id"])
-        return [self._hide(who, rid, r["text"]) for r in
+        terms = self._hidden_terms(who)
+        return [self._hide(terms, r["text"]) for r in
                 self._all("SELECT text FROM wrong_guess WHERE riddle_id = ? ORDER BY id", (rid,))]
 
     def remove_wrong_guess(self, who: Principal, ref: Ref, text: str) -> list[str]:
@@ -662,7 +674,7 @@ class Core:
                 raise Invalid(f"text is too long (limit {MAX_CHECK_CHARS} characters)")
             self._spend_probe_budget(who, "duplicates", [text])
         target = leak.normalise(text)[0]
-        terms: list[str] = [] if who.can(SCOPE_ANSWERS) else self._every_secret_term()  # once per request
+        terms = self._hidden_terms(who)  # once per request
         found: list[Row] = []
         for r in self._all("SELECT * FROM riddle WHERE deleted = 0"):
             if r["id"] == exclude or (not who.can(SCOPE_ANSWERS) and self._names_any_answer(r, terms)):
@@ -702,23 +714,30 @@ class Core:
         row = self._one("SELECT * FROM pending_change WHERE id = ?", (change_id,))
         if row is None:
             raise NotFound("change not found")
+        return self._present_change(who, row, self._hidden_terms(who))
+
+    def _present_change(self, who: Principal, row: sqlite3.Row, terms: list[str]) -> Row:
+        """One stored proposal. Without answers:read the proposed answer and aliases are dropped and every other
+        text (fields, tags, reason, author) is redacted by substring against `terms`."""
         fields: Row = json.loads(self._unseal(row["fields"]))
-        rid = int(row["riddle_id"])
         if not who.can(SCOPE_ANSWERS):
             fields.pop("answer", None)
             fields.pop("aliases", None)
-            fields = {k: self._hide(who, rid, v) if isinstance(v, str) else v for k, v in fields.items()}
-        return {"id": row["id"], "riddle_id": rid, "fields": fields, "author": row["author"],
-                "reason": self._hide(who, rid, row["reason"]), "status": row["status"], "created_at": row["created_at"]}
+            fields = {k: [self._hide(terms, str(x)) for x in v] if isinstance(v, list)
+                      else self._hide(terms, v) if isinstance(v, str) else v for k, v in fields.items()}
+        return {"id": row["id"], "riddle_id": int(row["riddle_id"]), "fields": fields,
+                "author": self._hide(terms, row["author"]), "reason": self._hide(terms, row["reason"]),
+                "status": row["status"], "created_at": row["created_at"]}
 
     def pending_changes(self, who: Principal, ref: Ref | None = None) -> list[Row]:
         who.require(SCOPE_READ)
         if ref is None:
-            rows = self._all("SELECT id FROM pending_change WHERE status = 'pending' ORDER BY id")
+            rows = self._all("SELECT * FROM pending_change WHERE status = 'pending' ORDER BY id")
         else:
-            rows = self._all("SELECT id FROM pending_change WHERE status = 'pending' AND riddle_id = ? ORDER BY id",
+            rows = self._all("SELECT * FROM pending_change WHERE status = 'pending' AND riddle_id = ? ORDER BY id",
                              (int(self._row(ref)["id"]),))
-        return [self.get_change(who, int(r["id"])) for r in rows]
+        terms = self._hidden_terms(who)  # once for every row
+        return [self._present_change(who, r, terms) for r in rows]
 
     def accept_change(self, who: Principal, change_id: int) -> Row:
         """Apply a pending change. One transaction: if the edit fails (for example the answer changed since the
