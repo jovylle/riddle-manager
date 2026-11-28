@@ -151,6 +151,51 @@ class BackendTests(unittest.TestCase):
             backend("hi")
         self.assertEqual(str(caught.exception), "cannot reach the model provider")
 
+    def test_user_agent_is_riddle_manager_not_urllib(self) -> None:
+        fake = self.provider(body=reply_body("ok"))
+        messages_backend(fake.url("/anthropic"), "m", FAKE_KEY, frozenset())("hi")
+        self.assertEqual(fake.seen[0].headers["user-agent"], "riddle-manager/1")
+
+    def test_session_header_is_stable_per_backend_and_differs_between_backends(self) -> None:
+        fake = self.provider(body=reply_body("ok"))
+        first, second = (messages_backend(fake.url("/anthropic"), "m", FAKE_KEY, frozenset(),
+                                          session_header="x-opencode-session") for _ in range(2))
+        first("one")
+        first("two")
+        second("three")
+        ids = [seen.headers["x-opencode-session"] for seen in fake.seen]
+        self.assertTrue(ids[0].startswith("rm-"))
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[0], ids[2])
+
+    def test_no_session_header_is_sent_without_a_session_header_name(self) -> None:
+        fake = self.provider(body=reply_body("ok"))
+        messages_backend(fake.url("/anthropic"), "m", FAKE_KEY, frozenset())("hi")
+        self.assertNotIn("x-opencode-session", fake.seen[0].headers)
+
+    def test_invalid_session_header_name_is_refused_without_echoing_it(self) -> None:
+        for name in ("x opencode", "x_opencode", "bad:name", "a" * 65, "x-api-key", "User-Agent"):
+            with self.subTest(name=name), self.assertRaises(ValueError) as caught:
+                messages_backend("https://llm.example.test/anthropic", "m", FAKE_KEY, frozenset({"llm.example.test"}),
+                                 session_header=name)
+            self.assertNotIn(name, str(caught.exception))
+
+    def test_provider_error_never_shows_the_key_or_the_session_id(self) -> None:
+        fake = self.provider(body=reply_body("ok"))
+        backend = messages_backend(fake.url("/anthropic"), "m", FAKE_KEY, frozenset(),
+                                   session_header="x-opencode-session")
+        backend("hi")
+        session = fake.seen[0].headers["x-opencode-session"]
+        fake.status = 401
+        message = f"session {session} with key {FAKE_KEY} was rejected"
+        fake.body = json.dumps({"error": {"message": message}}).encode("utf-8")
+        with self.assertRaises(RuntimeError) as caught:
+            backend("hi")
+        text = str(caught.exception)
+        self.assertIn("HTTP 401", text)
+        self.assertNotIn(session, text)
+        self.assertNotIn(FAKE_KEY, text)
+
 
 class MakeAiTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -206,6 +251,34 @@ class MakeAiTests(unittest.TestCase):
                 with self.assertRaises(RiddleError) as caught:
                     make_ai(self.core)
                 self.assertNotIn(FAKE_KEY, str(caught.exception))
+
+    def test_session_header_env_is_sent_with_one_id_on_every_call(self) -> None:
+        env = llm_env(self.fake.url("/anthropic"), RIDDLES_LLM_SESSION_HEADER="x-opencode-session")
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai = make_ai(self.core)
+        assert ai is not None
+        ai.ask(admin(), "test", "first")
+        ai.ask(admin(), "test", "second")
+        ids = [seen.headers["x-opencode-session"] for seen in self.fake.seen]
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(ids[0].startswith("rm-"))
+        self.assertEqual(ids[0], ids[1])
+
+    def test_session_header_is_not_sent_when_the_env_var_is_unset_or_empty(self) -> None:
+        for extra in ({}, {"RIDDLES_LLM_SESSION_HEADER": ""}):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, llm_env(self.fake.url("/anthropic"), **extra),
+                                                            clear=True):
+                ai = make_ai(self.core)
+            assert ai is not None
+            ai.ask(admin(), "test", "ping")
+            self.assertNotIn("x-opencode-session", self.fake.seen[-1].headers)
+
+    def test_invalid_session_header_env_is_a_riddle_error(self) -> None:
+        env = llm_env(self.fake.url("/anthropic"), RIDDLES_LLM_SESSION_HEADER="x opencode")
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(RiddleError, "RIDDLES_LLM_SESSION_HEADER") as caught:
+                make_ai(self.core)
+        self.assertNotIn("x opencode", str(caught.exception))
 
     def test_remote_base_on_an_allowed_host_is_accepted(self) -> None:
         env = llm_env("https://LLM.example.test/anthropic", RIDDLES_LLM_HOSTS=" LLM.example.test , ")

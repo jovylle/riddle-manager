@@ -25,7 +25,7 @@ from typing import Any
 
 from . import db, exporters, importers, remote, vault
 from .ai import EDIT_ACTIONS, Ai
-from .backend import cli_backend, messages_backend
+from .backend import cli_backend, messages_backend, valid_session_header
 from .core import Core
 from .models import (
     STATUSES,
@@ -140,10 +140,15 @@ def _http_ai(core: Core) -> Ai:
     hosts = frozenset(part.strip().lower() for part in _env("RIDDLES_LLM_HOSTS").split(",") if part.strip())
     if not hosts:
         raise RiddleError("set RIDDLES_LLM_HOSTS to the host of RIDDLES_LLM_BASE (comma-separated)")
+    session_header = _env("RIDDLES_LLM_SESSION_HEADER")
+    if session_header and not valid_session_header(session_header):
+        raise RiddleError("RIDDLES_LLM_SESSION_HEADER must be 1 to 64 letters, digits or hyphens, and not a header "
+                          "the client sets (for example x-opencode-session)")
     strong_model = _env("RIDDLES_LLM_STRONG_MODEL")
     try:
-        cheap = messages_backend(base, model, key, hosts)
-        strong = messages_backend(base, strong_model, key, hosts) if strong_model else None
+        cheap = messages_backend(base, model, key, hosts, session_header=session_header)
+        strong = (messages_backend(base, strong_model, key, hosts, session_header=session_header)
+                  if strong_model else None)
     except ValueError as exc:
         raise RiddleError(f"RIDDLES_LLM_BASE refused: {exc}") from None
     return Ai(core, cheap, strong, model_name=model, remote=True)

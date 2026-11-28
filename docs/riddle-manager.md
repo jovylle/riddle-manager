@@ -46,9 +46,22 @@ export RIDDLES_LLM_MODEL='<cheap model id>'
 export RIDDLES_LLM_STRONG_MODEL='<stronger model id>'         # optional; both tiers use RIDDLES_LLM_MODEL when unset
 export RIDDLES_LLM_KEY_FILE='<path to a mode 600 file holding the key>'   # preferred
 export RIDDLES_LLM_HOSTS='llm.example.test'                    # comma-separated hosts the base URL may use
+export RIDDLES_LLM_SESSION_HEADER='<header name>'             # optional, for example x-opencode-session
 ```
 
-`RIDDLES_LLM_KEY='<key>'` also works, but the key file is safer. The file must be mode 600 or stricter, or it is refused. Rules: https only (plain http only for 127.0.0.1, localhost, ::1); the base host must be in `RIDDLES_LLM_HOSTS`; no user name, query or fragment in the URL; redirects are refused; a reply is capped at 1 MiB; errors never show the key. If `RIDDLES_LLM_BASE` or `RIDDLES_LLM_MODEL` is set, the endpoint is used and the command settings below are ignored.
+`RIDDLES_LLM_KEY='<key>'` also works, but the key file is safer. The file must be mode 600 or stricter, or it is refused. Rules: https only (plain http only for 127.0.0.1, localhost, ::1); the base host must be in `RIDDLES_LLM_HOSTS`; no user name, query or fragment in the URL; redirects are refused; a reply is capped at 1 MiB; errors never show the key or the session id. Every request sends `User-Agent: riddle-manager/1`. If `RIDDLES_LLM_BASE` or `RIDDLES_LLM_MODEL` is set, the endpoint is used and the command settings below are ignored.
+
+`RIDDLES_LLM_SESSION_HEADER` names a header that carries one opaque id, `rm-` plus random hex, created when the server starts and sent with every call. Leave it empty or unset to send no header. Use it only when the provider asks for a per-conversation header. The name is 1 to 64 letters, digits or hyphens, and it cannot be a header the client already sets (`x-api-key`, `anthropic-version`, `content-type`, `user-agent`).
+
+**OpenCode Go example** (the gateway rejects requests with `MissingSessionID` unless the session header is sent):
+
+```
+export RIDDLES_LLM_BASE='https://opencode.ai/inference/go/anthropic'
+export RIDDLES_LLM_MODEL='deepseek-v4.1-flash'
+export RIDDLES_LLM_HOSTS='opencode.ai'
+export RIDDLES_LLM_SESSION_HEADER='x-opencode-session'
+export RIDDLES_LLM_KEY_FILE='<path to a mode 600 file holding the key>'
+```
 
 **A local command** (used when the endpoint variables are not set). Any command that reads the prompt on stdin and prints the reply:
 
