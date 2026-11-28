@@ -1,5 +1,6 @@
 """Stored free text (versions, cast, wrong guesses, pending changes) is redacted for a caller without answers:read
-against EVERY riddle's answer by substring, not only against its own as whole words. Every answer is a made-up fixture."""
+against EVERY riddle's answer by substring, not only against its own as whole words.
+Every answer is a made-up fixture."""
 import json
 import unittest
 from typing import Any

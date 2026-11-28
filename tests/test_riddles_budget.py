@@ -3,6 +3,7 @@ message probe, the raw-text filters, episode strings, model output filters and t
 Every answer here is a made-up fixture."""
 import json
 import unittest
+from typing import Any
 from unittest import mock
 
 from riddles import leak
@@ -224,7 +225,7 @@ class RawTextFilterTests(unittest.TestCase):
                                                  answer=OTHER, tags=["well"], code="E03")["id"])
         self.who = reader()
 
-    def codes(self, who: Principal, **kw: str) -> list[str]:
+    def codes(self, who: Principal, **kw: Any) -> list[str]:
         return [r["code"] for r in self.core.list_riddles(who, **kw)["items"]]
 
     def test_a_tag_probe_finds_nothing_for_a_caller_without_answers_read(self) -> None:

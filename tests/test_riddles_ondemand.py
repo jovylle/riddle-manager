@@ -3,10 +3,12 @@ an idle period, and writes the UI login link to a private file when asked. Real 
 fixtures, temporary RIDDLES_HOME. Nothing here reaches the real home or a real host."""
 from __future__ import annotations
 
+import ctypes
 import http.client
 import os
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -53,7 +55,8 @@ class AdoptListeningSocketTests(_CoreCase):
         self.assertEqual(server.server_address[1], sock.getsockname()[1])
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
-        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=5)))
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
         conn = http.client.HTTPConnection("127.0.0.1", sock.getsockname()[1], timeout=5)
         conn.request("GET", "/healthz")
         self.assertEqual(conn.getresponse().status, 200)
@@ -98,13 +101,18 @@ class IdleStopTests(_CoreCase):
 
 
 class LaunchdSocketTests(unittest.TestCase):
-    @unittest.skipUnless(os.uname().sysname == "Darwin", "launch_activate_socket exists only on macOS")
     def test_not_started_by_launchd_returns_none(self) -> None:
-        # This test process was not started by launchd, so the call reports an error and the helper returns None.
-        self.assertIsNone(cli._launchd_socket())
+        # libSystem is replaced by a fake that reports an error, as launchd does for a process it did not start.
+        # The fake makes this run on every platform, so the test is never skipped.
+        lib = mock.Mock()
+        lib.launch_activate_socket.return_value = 1
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(ctypes, "CDLL", return_value=lib):
+            self.assertIsNone(cli._launchd_socket())
+        lib.launch_activate_socket.assert_called_once()
+        self.assertEqual(lib.launch_activate_socket.call_args.args[0], b"Listeners")
 
     def test_non_darwin_returns_none(self) -> None:
-        with mock.patch.object(cli.sys, "platform", "linux"):
+        with mock.patch.object(sys, "platform", "linux"):
             self.assertIsNone(cli._launchd_socket())
 
 

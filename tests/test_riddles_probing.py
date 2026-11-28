@@ -343,7 +343,8 @@ class TermCacheTests(unittest.TestCase):
         boss = admin()
         for i in range(300):
             core.create_riddle(boss, language="en", text=f"line number {i} of the long set",
-                               answer=f"zzanswer{i:04d}zz", aliases=[f"zzalias{i:04d}zz"], notes=f"note {i}", tags=[f"tag{i}"], code=f"E{i + 1}")
+                               answer=f"zzanswer{i:04d}zz", aliases=[f"zzalias{i:04d}zz"], notes=f"note {i}",
+                               tags=[f"tag{i}"], code=f"E{i + 1}")
         who = talker()
         with mock.patch.object(core, "_load_terms", wraps=core._load_terms) as load:
             started = time.perf_counter()

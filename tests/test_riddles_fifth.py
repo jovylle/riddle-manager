@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from riddles import leak
+from riddles import db, leak
 from riddles.ai import Ai
 from riddles.chat import Chat
 from riddles.core import (
@@ -19,7 +19,6 @@ from riddles.core import (
     STORED_UNITS_CAP,
     Core,
 )
-from riddles import db
 from riddles.db import connect
 from riddles.models import Forbidden, Invalid, Principal, admin, with_scopes
 from riddles.vault import Vault

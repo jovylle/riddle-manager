@@ -526,7 +526,8 @@ class Core:
                      tag: str | None = None, q: str | None = None, include_deleted: bool = False,
                      limit: int = 100, offset: int = 0) -> Row:
         who.require(SCOPE_READ)
-        where, args = ["1=1"], []
+        where: list[str] = ["1=1"]
+        args: list[Any] = []
         if not include_deleted:
             where.append("r.deleted = 0")
         if language:
@@ -845,7 +846,8 @@ class Core:
             raise Invalid("a change needs at least one editable field")
         self._validate(**{k: v for k, v in fields.items() if k in RIDDLE_EDITABLE})
         self._cap_lists(who, fields.get("aliases"), fields.get("tags"))
-        self._new_terms(who, fields.get("answer"), fields.get("aliases"))  # a short alias would block every chat message
+        # A short alias would block every chat message.
+        self._new_terms(who, fields.get("answer"), fields.get("aliases"))
         if not who.can(SCOPE_ANSWERS):
             open_now = self._one("SELECT COUNT(*) AS n FROM pending_change WHERE status = 'pending' AND principal = ?",
                                  (who.name,))
