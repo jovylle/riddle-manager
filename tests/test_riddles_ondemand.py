@@ -1,0 +1,124 @@
+"""On-demand serving: the server can take a listening socket from its caller (launchd's Sockets key), stops after
+an idle period, and writes the UI login link to a private file when asked. Real loopback sockets, made-up
+fixtures, temporary RIDDLES_HOME. Nothing here reaches the real home or a real host."""
+from __future__ import annotations
+
+import http.client
+import os
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest import mock
+
+from riddles import api, cli
+
+
+def _listener() -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    return sock
+
+
+class _CoreCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {"RIDDLES_HOME": str(self.root / "home")})
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.tmp.cleanup()
+
+
+class AdoptListeningSocketTests(_CoreCase):
+    def test_server_uses_the_socket_it_is_given(self) -> None:
+        from riddles.core import Core
+        from riddles.db import connect
+        from riddles.tokens import TokenStore
+
+        sock = _listener()
+        self.addCleanup(sock.close)
+        core = Core(connect(":memory:"))
+        self.addCleanup(core.conn.close)
+        server = api.make_server(core, TokenStore(self.root / "tokens.json"), listen_socket=sock)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.server_address[1], sock.getsockname()[1])
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(timeout=5)))
+        conn = http.client.HTTPConnection("127.0.0.1", sock.getsockname()[1], timeout=5)
+        conn.request("GET", "/healthz")
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+
+
+class IdleStopTests(_CoreCase):
+    def _server(self) -> tuple[api._Server, threading.Thread]:
+        from riddles.core import Core
+        from riddles.db import connect
+        from riddles.tokens import TokenStore
+
+        core = Core(connect(":memory:"))
+        self.addCleanup(core.conn.close)
+        server = api.make_server(core, TokenStore(self.root / "tokens.json"), listen_socket=_listener())
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        return server, thread
+
+    def test_stops_after_idle_period(self) -> None:
+        server, thread = self._server()
+        watcher = threading.Thread(target=api._stop_when_idle, args=(server, 0.3), daemon=True)
+        watcher.start()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive(), "serve_forever should return once the server is idle")
+
+    def test_open_connection_keeps_it_running(self) -> None:
+        server, thread = self._server()
+        port = server.server_address[1]
+        held = socket.create_connection(("127.0.0.1", port), timeout=5)  # connected, nothing sent yet
+        self.addCleanup(held.close)
+        time.sleep(0.1)
+        self.assertFalse(server.is_idle_for(0.0))
+        watcher = threading.Thread(target=api._stop_when_idle, args=(server, 0.3), daemon=True)
+        watcher.start()
+        thread.join(timeout=0.8)
+        self.assertTrue(thread.is_alive(), "an open connection must keep the server up")
+        held.close()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+
+
+class LaunchdSocketTests(unittest.TestCase):
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "launch_activate_socket exists only on macOS")
+    def test_not_started_by_launchd_returns_none(self) -> None:
+        # This test process was not started by launchd, so the call reports an error and the helper returns None.
+        self.assertIsNone(cli._launchd_socket())
+
+    def test_non_darwin_returns_none(self) -> None:
+        with mock.patch.object(cli.sys, "platform", "linux"):
+            self.assertIsNone(cli._launchd_socket())
+
+
+class ServeCommandTests(_CoreCase):
+    def test_writes_login_link_to_private_file_and_exits_when_idle(self) -> None:
+        link_file = self.root / "run" / "ui-login.url"
+        extra = {"RIDDLES_UI_LINK_FILE": str(link_file)}
+        with mock.patch.dict(os.environ, extra), mock.patch.object(cli, "_launchd_socket", return_value=None):
+            code = cli.cmd_serve(Namespace(host="127.0.0.1", port=0, idle_exit=0.5))
+        self.assertEqual(code, 0)
+        text = link_file.read_text(encoding="utf-8")
+        self.assertIn("#token=", text)
+        self.assertEqual(stat.S_IMODE(link_file.stat().st_mode), 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()

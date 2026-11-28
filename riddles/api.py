@@ -1024,9 +1024,31 @@ class _Server(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on connections served at once. A connection over the cap gets a 503 and is
     closed at once, so a flood of idle connections cannot use up every thread."""
 
-    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], max_connections: int) -> None:
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], max_connections: int,
+                 listen_socket: socket.socket | None = None) -> None:
         self._slots = threading.BoundedSemaphore(max_connections)
-        super().__init__(address, handler)
+        # Connections in flight and the last time one started or ended, for the idle stop (see serve).
+        self._count_lock = threading.Lock()
+        self.active = 0
+        self.last_activity = time.monotonic()
+        if listen_socket is None:
+            super().__init__(address, handler)
+            return
+        # A socket already listening (launchd's Sockets key): use it instead of binding a new one.
+        super().__init__(address, handler, bind_and_activate=False)
+        self.socket.close()
+        self.socket = listen_socket
+        self.server_address = listen_socket.getsockname()
+
+    def is_idle_for(self, seconds: float) -> bool:
+        """True when no connection is open and none has started or ended for `seconds`."""
+        with self._count_lock:
+            return self.active == 0 and time.monotonic() - self.last_activity >= seconds
+
+    def _touch(self, delta: int) -> None:
+        with self._count_lock:
+            self.active += delta
+            self.last_activity = time.monotonic()
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
@@ -1037,9 +1059,11 @@ class _Server(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
+        self._touch(1)
         try:
             super().process_request(request, client_address)
         except BaseException:
+            self._touch(-1)
             self._slots.release()
             raise
 
@@ -1047,6 +1071,7 @@ class _Server(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._touch(-1)
             self._slots.release()
 
 
@@ -1071,7 +1096,8 @@ def make_server(core: Core, tokens: TokenStore, ai: Ai | None = None, chat: Chat
                 cast_dir: Path | None = None, mcp_handler: McpHandler | None = None,
                 public_hosts: frozenset[str] = frozenset(), trust_proxy: bool = False,
                 clock: Callable[[], float] = time.monotonic, request_deadline: float = REQUEST_DEADLINE,
-                max_connections: int = MAX_CONNECTIONS) -> ThreadingHTTPServer:
+                max_connections: int = MAX_CONNECTIONS,
+                listen_socket: socket.socket | None = None) -> _Server:
     throttles = Throttles(
         general=RateLimiter(RATE_LIMIT, RATE_WINDOW, clock),
         leak=RateLimiter(LEAK_RATE_LIMIT, LEAK_RATE_WINDOW, clock),
@@ -1080,16 +1106,26 @@ def make_server(core: Core, tokens: TokenStore, ai: Ai | None = None, chat: Chat
     )
     app = App(core, tokens, ai, chat, videos_dir or DEFAULT_VIDEOS, cast_dir or DEFAULT_CAST, throttles,
               mcp_handler, public_hosts, trust_proxy, request_deadline)
-    return _Server((host, port), _bind(app), max_connections)
+    return _Server((host, port), _bind(app), max_connections, listen_socket)
+
+
+def _stop_when_idle(server: _Server, idle_exit: float) -> None:
+    """Stop serving once the server has been idle for `idle_exit` seconds. The process then exits; launchd starts
+    it again on the next connection."""
+    while not server.is_idle_for(idle_exit):
+        time.sleep(min(1.0, idle_exit))
+    server.shutdown()
 
 
 def serve(core: Core, tokens: TokenStore, ai: Ai | None, chat: Chat | None, host: str, port: int,
           videos_dir: Path | None = None, cast_dir: Path | None = None,
           mcp_handler: McpHandler | None = None, public_hosts: frozenset[str] = frozenset(),
-          trust_proxy: bool = False) -> None:
+          trust_proxy: bool = False, listen_socket: socket.socket | None = None, idle_exit: float = 0) -> None:
     server = make_server(core, tokens, ai, chat, host, port, videos_dir, cast_dir, mcp_handler, public_hosts,
-                         trust_proxy)
+                         trust_proxy, listen_socket=listen_socket)
     print(f"riddle manager on http://{host}:{server.server_address[1]}/")
+    if idle_exit > 0:
+        threading.Thread(target=_stop_when_idle, args=(server, idle_exit), daemon=True, name="riddles-idle").start()
     try:
         server.serve_forever()
     finally:
