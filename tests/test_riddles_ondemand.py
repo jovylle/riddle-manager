@@ -6,9 +6,9 @@ from __future__ import annotations
 import ctypes
 import http.client
 import os
+import platform
 import socket
 import stat
-import sys
 import tempfile
 import threading
 import time
@@ -106,13 +106,14 @@ class LaunchdSocketTests(unittest.TestCase):
         # The fake makes this run on every platform, so the test is never skipped.
         lib = mock.Mock()
         lib.launch_activate_socket.return_value = 1
-        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(ctypes, "CDLL", return_value=lib):
+        with mock.patch.object(platform, "system", return_value="Darwin"), \
+                mock.patch.object(ctypes, "CDLL", return_value=lib):
             self.assertIsNone(cli._launchd_socket())
         lib.launch_activate_socket.assert_called_once()
         self.assertEqual(lib.launch_activate_socket.call_args.args[0], b"Listeners")
 
     def test_non_darwin_returns_none(self) -> None:
-        with mock.patch.object(sys, "platform", "linux"):
+        with mock.patch.object(platform, "system", return_value="Linux"):
             self.assertIsNone(cli._launchd_socket())
 
 
