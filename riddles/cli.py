@@ -15,6 +15,7 @@ import getpass
 import ipaddress
 import json
 import os
+import platform
 import socket
 import stat
 import sys
@@ -524,7 +525,7 @@ def _daily_backup(core: Core) -> None:
 def _launchd_socket(name: str = "Listeners") -> socket.socket | None:
     """The listening socket launchd holds for this job's Sockets key, or None when launchd did not start us.
     Calls launch_activate_socket in libSystem through ctypes, so no dependency is added."""
-    if sys.platform != "darwin":
+    if platform.system() != "Darwin":
         return None
     lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
     lib.launch_activate_socket.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_int)),
