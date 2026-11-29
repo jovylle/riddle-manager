@@ -536,9 +536,27 @@ def _launchd_socket(name: str = "Listeners") -> socket.socket | None:
     count = ctypes.c_size_t(0)
     if lib.launch_activate_socket(name.encode(), ctypes.byref(fds), ctypes.byref(count)) != 0 or count.value == 0:
         return None
-    fd = fds[0]
-    lib.free(fds)  # the array was allocated by launchd; the descriptor it names stays open
-    return socket.socket(fileno=fd)
+    returned = [fds[i] for i in range(count.value)]
+    # The array was allocated by launchd; the descriptors it names stay open until we close them.
+    lib.free(fds)
+    if len(returned) != 1:
+        # serve accepts one listener. Keeping the others open would leave sockets that serve nothing.
+        for fd in returned:
+            os.close(fd)
+        raise RuntimeError(f"launchd returned {len(returned)} listeners for {name!r}; serve accepts one")
+    return socket.socket(fileno=returned[0])
+
+
+def _require_loopback_listener(sock: socket.socket) -> None:
+    """Refuse an inherited listener that is not bound to loopback. Closes it before raising."""
+    host = str(sock.getsockname()[0])
+    if sock.family == socket.AF_INET and host.startswith("127."):
+        return
+    if sock.family == socket.AF_INET6 and host == "::1":
+        return
+    sock.close()
+    family = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}.get(sock.family, "non-IP")
+    raise RiddleError(f"launchd gave serve a non-loopback {family} listener ({host}); serve only listens on loopback")
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -551,6 +569,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     trust_proxy = _env("RIDDLES_TRUST_PROXY") == "1"
     # Under launchd the listening socket comes from the plist's Sockets key, so the host and port come from there.
     listen = _launchd_socket()
+    if listen is not None:
+        _require_loopback_listener(listen)
     tokens = _tokens()
     # The UI login token has every scope, answers:read included. It exists only for a local session: when the
     # server is published no such token is issued, so no client through the tunnel can ever hold one.

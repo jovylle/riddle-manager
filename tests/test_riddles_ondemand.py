@@ -15,9 +15,11 @@ import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from riddles import api, cli
+from riddles.models import RiddleError
 
 
 def _listener() -> socket.socket:
@@ -26,6 +28,20 @@ def _listener() -> socket.socket:
     sock.bind(("127.0.0.1", 0))
     sock.listen(16)
     return sock
+
+
+def _fake_libsystem(fds: list[int]) -> mock.Mock:
+    """A libSystem stand-in whose launch_activate_socket reports the given descriptors, as launchd does."""
+    lib = mock.Mock()
+    array = (ctypes.c_int * len(fds))(*fds)  # the closure keeps this array alive while the fake is in use
+
+    def activate(_name: bytes, out_fds: Any, out_count: Any) -> int:
+        out_fds.contents = ctypes.c_int.from_address(ctypes.addressof(array))
+        out_count.value = len(fds)
+        return 0
+
+    lib.launch_activate_socket.side_effect = activate
+    return lib
 
 
 class _CoreCase(unittest.TestCase):
@@ -116,8 +132,41 @@ class LaunchdSocketTests(unittest.TestCase):
         with mock.patch.object(platform, "system", return_value="Linux"):
             self.assertIsNone(cli._launchd_socket())
 
+    def test_several_listeners_are_all_closed_and_refused(self) -> None:
+        lib = _fake_libsystem([41, 42])
+        with mock.patch.object(platform, "system", return_value="Darwin"), \
+                mock.patch.object(ctypes, "CDLL", return_value=lib), \
+                mock.patch.object(ctypes, "byref", side_effect=lambda obj: obj), \
+                mock.patch.object(os, "close") as close:
+            with self.assertRaisesRegex(RuntimeError, "2 listeners"):
+                cli._launchd_socket()
+        self.assertEqual([c.args[0] for c in close.call_args_list], [41, 42])
+        lib.free.assert_called_once()
+
+    def test_one_listener_is_adopted(self) -> None:
+        sock = _listener()
+        self.addCleanup(sock.close)
+        lib = _fake_libsystem([os.dup(sock.fileno())])
+        with mock.patch.object(platform, "system", return_value="Darwin"), \
+                mock.patch.object(ctypes, "CDLL", return_value=lib), \
+                mock.patch.object(ctypes, "byref", side_effect=lambda obj: obj):
+            adopted = cli._launchd_socket()
+        self.assertIsNotNone(adopted)
+        assert adopted is not None
+        self.addCleanup(adopted.close)
+        self.assertEqual(adopted.getsockname(), sock.getsockname())
+
 
 class ServeCommandTests(_CoreCase):
+    def test_non_loopback_inherited_listener_is_refused(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("0.0.0.0", 0))
+        sock.listen(1)
+        with mock.patch.object(cli, "_launchd_socket", return_value=sock), \
+                self.assertRaisesRegex(RiddleError, "non-loopback IPv4 listener"):
+            cli.cmd_serve(Namespace(host="127.0.0.1", port=0, idle_exit=0.5))
+        self.assertEqual(sock.fileno(), -1, "the refused listener must be closed")
+
     def test_writes_login_link_to_private_file_and_exits_when_idle(self) -> None:
         link_file = self.root / "run" / "ui-login.url"
         extra = {"RIDDLES_UI_LINK_FILE": str(link_file)}
