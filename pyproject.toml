@@ -31,3 +31,5 @@ ignore = [
 "riddles/core.py" = ["S608"]
 # remote.py only opens http URLs on loopback; the scheme and host are validated before any request (ADR 0005).
 "riddles/remote.py" = ["S310"]
+# backend.py opens only the model base URL, which _endpoint() checks for https (or loopback http) and the host allow-list first.
+"riddles/backend.py" = ["S310"]
