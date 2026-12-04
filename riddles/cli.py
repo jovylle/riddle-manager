@@ -10,10 +10,13 @@ Gotchas:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import getpass
 import ipaddress
 import json
 import os
+import platform
+import socket
 import stat
 import sys
 import threading
@@ -519,6 +522,43 @@ def _daily_backup(core: Core) -> None:
     threading.Thread(target=loop, daemon=True, name="riddles-backup").start()
 
 
+def _launchd_socket(name: str = "Listeners") -> socket.socket | None:
+    """The listening socket launchd holds for this job's Sockets key, or None when launchd did not start us.
+    Calls launch_activate_socket in libSystem through ctypes, so no dependency is added."""
+    if platform.system() != "Darwin":
+        return None
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.launch_activate_socket.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_int)),
+                                           ctypes.POINTER(ctypes.c_size_t)]
+    lib.launch_activate_socket.restype = ctypes.c_int
+    lib.free.argtypes = [ctypes.c_void_p]
+    fds = ctypes.POINTER(ctypes.c_int)()
+    count = ctypes.c_size_t(0)
+    if lib.launch_activate_socket(name.encode(), ctypes.byref(fds), ctypes.byref(count)) != 0 or count.value == 0:
+        return None
+    returned = [fds[i] for i in range(count.value)]
+    # The array was allocated by launchd; the descriptors it names stay open until we close them.
+    lib.free(fds)
+    if len(returned) != 1:
+        # serve accepts one listener. Keeping the others open would leave sockets that serve nothing.
+        for fd in returned:
+            os.close(fd)
+        raise RuntimeError(f"launchd returned {len(returned)} listeners for {name!r}; serve accepts one")
+    return socket.socket(fileno=returned[0])
+
+
+def _require_loopback_listener(sock: socket.socket) -> None:
+    """Refuse an inherited listener that is not bound to loopback. Closes it before raising."""
+    host = str(sock.getsockname()[0])
+    if sock.family == socket.AF_INET and host.startswith("127."):
+        return
+    if sock.family == socket.AF_INET6 and host == "::1":
+        return
+    sock.close()
+    family = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}.get(sock.family, "non-IP")
+    raise RiddleError(f"launchd gave serve a non-loopback {family} listener ({host}); serve only listens on loopback")
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     if not _is_loopback(args.host):
         raise RiddleError(f"refusing to serve on {args.host}: only loopback hosts (127.0.0.1, ::1, localhost)")
@@ -527,11 +567,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # Read once, here: the tunnel's public host names, and whether CF-Connecting-IP is trusted (behind the tunnel only).
     public_hosts = api.parse_public_hosts(_env("RIDDLES_PUBLIC_HOSTS"))
     trust_proxy = _env("RIDDLES_TRUST_PROXY") == "1"
+    # Under launchd the listening socket comes from the plist's Sockets key, so the host and port come from there.
+    listen = _launchd_socket()
+    if listen is not None:
+        _require_loopback_listener(listen)
     tokens = _tokens()
     # The UI login token has every scope, answers:read included. It exists only for a local session: when the
     # server is published no such token is issued, so no client through the tunnel can ever hold one.
     token = None if _public_mode() else tokens.issue_ephemeral("ui-admin")
     shown = {"localhost": "127.0.0.1", "::1": "[::1]"}.get(args.host, args.host)
+    port = int(listen.getsockname()[1]) if listen is not None else args.port
     with _database() as core:
         ai = make_ai(core)
         chat = make_chat(core, ai)
@@ -541,12 +586,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
             return mcp.handle_http(body, who, core, ai)
 
         if token is None:
-            print(f"http://{shown}:{args.port}/ (public mode: no UI login token; make one with `riddles token create`)",
+            print(f"http://{shown}:{port}/ (public mode: no UI login token; make one with `riddles token create`)",
                   flush=True)
         else:
-            print(f"http://{shown}:{args.port}/#token={token}", flush=True)
-        api.serve(core, tokens, ai, chat, args.host, args.port, DEFAULT_VIDEOS, DEFAULT_CAST, mcp_handler=mcp_http,
-                  public_hosts=public_hosts, trust_proxy=trust_proxy)
+            link = f"http://{shown}:{port}/#token={token}"
+            # RIDDLES_UI_LINK_FILE keeps the login link out of stdout, which a launchd job would write to a log.
+            if link_file := _env("RIDDLES_UI_LINK_FILE"):
+                _write_private(Path(link_file).expanduser(), link + "\n")
+            else:
+                print(link, flush=True)
+        api.serve(core, tokens, ai, chat, args.host, port, DEFAULT_VIDEOS, DEFAULT_CAST, mcp_handler=mcp_http,
+                  public_hosts=public_hosts, trust_proxy=trust_proxy, listen_socket=listen,
+                  idle_exit=args.idle_exit)
     return 0
 
 
@@ -710,6 +761,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("serve", cmd_serve, "run the local web UI and REST API (loopback only)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--idle-exit", type=float, default=0, metavar="SECONDS",
+                   help="stop after this many idle seconds with no open connection (0 = never; default 0)")
 
     add("mcp", cmd_mcp, f"run the MCP server over stdio (token in {AUTH_ENV}; {API_URL_ENV} uses a running serve)")
 

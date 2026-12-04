@@ -21,7 +21,7 @@ OLD = "zzoldfixtureanswerzz"
 PENDING = "zzpendingfixturezz"
 LINE = "I hum in the dark and nobody sees my face."
 TRICKY = ["ß", "ẞ", "ﬁ", "ﬃ", "İ", "ǆ", "ǅ", "ŉ", "ǰ", "ΐ", "é", "é", "́", "-", " ", "x", "7", "Ⅷ", "ﷺ",
-          "한", "日", "ö", "ſ", "ς", "Σ", "​", "\U0001f600", "ǈ", "Ǳ"]
+          "한", "日", "ö", "\u017f", "ς", "Σ", "​", "\U0001f600", "ǈ", "Ǳ"]
 VAULT = Vault.create("a long made-up fixture passphrase")  # scrypt is slow on purpose; derive once
 
 OPEN: list[Core] = []
@@ -66,7 +66,7 @@ class NormaliseTests(unittest.TestCase):
     def test_there_is_one_index_entry_per_normalised_character(self) -> None:
         rng = random.Random(7)
         for _ in range(600):
-            text = "".join(rng.choice(TRICKY + ["mirror", "a", " "]) for _ in range(rng.randint(0, 14)))
+            text = "".join(rng.choice([*TRICKY, "mirror", "a", " "]) for _ in range(rng.randint(0, 14)))
             self.assertAligned(text)
         for ch in TRICKY:
             self.assertAligned(ch)
@@ -120,7 +120,7 @@ class ProbeBudgetTests(unittest.TestCase):
             "add_wrong_guess": lambda w, t: c.add_wrong_guess(w, rid, t),
             "propose_change": lambda w, t: c.reject_change(
                 w, int(c.propose_change(w, rid, {"notes": t}, t, "ai:x")["id"])),
-            "answer_exists": lambda w, t: c.answer_exists(w, t),
+            "answer_exists": c.answer_exists,
             "names_answer": lambda w, t: c.names_answer(w, rid, t),
         }
 

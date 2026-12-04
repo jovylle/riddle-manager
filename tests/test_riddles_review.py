@@ -3,10 +3,10 @@ connection cap, the per-token AI cap, the chat probe budget, episode paths, and 
 Every answer is a made-up fixture. Servers run on loopback ports chosen by the OS, with an in-memory Core."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
-import http.client
 import socket
 import sqlite3
 import sys

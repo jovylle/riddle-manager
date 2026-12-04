@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from riddles import cli
+from riddles import cli, db
 from riddles.models import VIDEO_THREAD_SCOPES
 from riddles.tokens import TokenStore
 
@@ -51,7 +51,7 @@ class CliTests(unittest.TestCase):
 
     def test_token_reset_quota_prints_a_count_only(self) -> None:
         self.run_cli("init")
-        conn = cli.db.connect(self.home / "riddles.db")
+        conn = db.connect(self.home / "riddles.db")
         conn.execute("INSERT INTO stored_quota (principal, units, terms) VALUES ('ann', 37, 2)")
         conn.close()
         code, out, _ = self.run_cli("token", "reset-quota", "ann")
